@@ -22,6 +22,8 @@ Hardware sync wiring (BlackflyS 6-pin GPIO):
 from __future__ import annotations
 
 import logging
+import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -215,6 +217,25 @@ def _set_newest_only_buffer(cam, label: str = "?") -> None:
     nodemap, NOT the main camera nodemap, so access goes through
     GetTLStreamNodeMap() rather than the cam.* attribute shortcut.
     """
+    _set_stream_buffer(cam, "NewestOnly", label=label)
+
+
+#: Host-side frames buffered per camera with OldestFirst (≈1–3 s at 20–60 fps).
+#: Each buffer holds one raw frame (~2.3 MB at 1920×1200 Bayer8).
+STREAM_BUFFER_COUNT = 60
+
+
+def _set_stream_buffer(
+    cam, mode: str = "OldestFirst", count: int = STREAM_BUFFER_COUNT, label: str = "?"
+) -> str | None:
+    """Set the TLStream buffer handling mode (and manual buffer count).
+
+    ``OldestFirst`` (FIFO) delivers every frame the camera produced; it is only safe
+    together with timestamp pairing (``app.capture.sync.StereoPairer``) — with
+    arrival-order pairing a lagging FIFO desynchronises the pair, which is why the
+    old code used ``NewestOnly`` (and silently lost frames instead).
+    Returns the mode actually set, or None if the node is not writable.
+    """
     import PySpin
 
     try:
@@ -222,17 +243,91 @@ def _set_newest_only_buffer(cam, label: str = "?") -> None:
         node = PySpin.CEnumerationPtr(s_nodemap.GetNode("StreamBufferHandlingMode"))
         if not PySpin.IsAvailable(node) or not PySpin.IsWritable(node):
             _log.debug("buffer[%s]: StreamBufferHandlingMode not writable", label)
-            return
-        entry = node.GetEntryByName("NewestOnly")
+            return None
+        entry = node.GetEntryByName(mode)
         if not PySpin.IsAvailable(entry) or not PySpin.IsReadable(entry):
-            _log.debug("buffer[%s]: NewestOnly entry not available", label)
-            return
+            _log.debug("buffer[%s]: %s entry not available", label, mode)
+            return None
         node.SetIntValue(entry.GetValue())
+        if mode != "NewestOnly":
+            cmode = PySpin.CEnumerationPtr(s_nodemap.GetNode("StreamBufferCountMode"))
+            manual = cmode.GetEntryByName("Manual") if PySpin.IsAvailable(cmode) else None
+            if manual is not None and PySpin.IsWritable(cmode) and PySpin.IsReadable(manual):
+                cmode.SetIntValue(manual.GetValue())
+            cnt = PySpin.CIntegerPtr(s_nodemap.GetNode("StreamBufferCountManual"))
+            if PySpin.IsAvailable(cnt) and PySpin.IsWritable(cnt):
+                cnt.SetValue(int(max(cnt.GetMin(), min(count, cnt.GetMax()))))
         _log.info(
             "buffer[%s]: StreamBufferHandlingMode = %s", label, node.GetCurrentEntry().GetSymbolic()
         )
+        return mode
     except Exception as exc:
-        _log.debug("buffer[%s]: failed to set NewestOnly (%s)", label, exc)
+        _log.debug("buffer[%s]: failed to set %s (%s)", label, mode, exc)
+        return None
+
+
+def _enable_chunk_data(cam, label: str = "?") -> bool:
+    """Embed FrameID + Timestamp in every image (chunk data).  True if FrameID is on.
+
+    The FrameID is the camera's own exposure counter — on a hardware-triggered
+    secondary it counts received triggers — so gaps identify exactly which
+    exposure a camera lost.  Must be set before BeginAcquisition.
+    """
+    import PySpin
+
+    try:
+        nodemap = cam.GetNodeMap()
+        active = PySpin.CBooleanPtr(nodemap.GetNode("ChunkModeActive"))
+        selector = PySpin.CEnumerationPtr(nodemap.GetNode("ChunkSelector"))
+        enable = PySpin.CBooleanPtr(nodemap.GetNode("ChunkEnable"))
+        if not PySpin.IsAvailable(active) or not PySpin.IsWritable(active):
+            _log.debug("chunk[%s]: ChunkModeActive not writable", label)
+            return False
+        active.SetValue(True)
+        frame_id_on = False
+        for name in ("FrameID", "Timestamp"):
+            entry = selector.GetEntryByName(name)
+            if entry is None or not PySpin.IsAvailable(entry) or not PySpin.IsReadable(entry):
+                continue
+            selector.SetIntValue(entry.GetValue())
+            if PySpin.IsWritable(enable):
+                enable.SetValue(True)
+                frame_id_on = frame_id_on or name == "FrameID"
+        _log.info("chunk[%s]: FrameID chunk %s", label, "on" if frame_id_on else "unavailable")
+        return frame_id_on
+    except Exception as exc:
+        _log.debug("chunk[%s]: chunk data unavailable (%s)", label, exc)
+        return False
+
+
+def _latch_clock_offset(cam, label: str = "?") -> int | None:
+    """Offset (ns) that maps this camera's timestamp clock onto the host clock.
+
+    Latches the camera clock (``TimestampLatch`` → ``TimestampLatchValue``) between
+    two ``time.perf_counter_ns()`` reads; ``host = camera + offset``.  The USB
+    round-trip bounds the error (typically well under a millisecond), far below
+    half a frame period — enough to pair frames across cameras.  None if the
+    camera has no latch nodes.
+    """
+    import time
+
+    import PySpin
+
+    try:
+        nodemap = cam.GetNodeMap()
+        cmd = PySpin.CCommandPtr(nodemap.GetNode("TimestampLatch"))
+        val = PySpin.CIntegerPtr(nodemap.GetNode("TimestampLatchValue"))
+        if not (PySpin.IsAvailable(cmd) and PySpin.IsWritable(cmd)):
+            return None
+        if not (PySpin.IsAvailable(val) and PySpin.IsReadable(val)):
+            return None
+        t0 = time.perf_counter_ns()
+        cmd.Execute()
+        t1 = time.perf_counter_ns()
+        return (t0 + t1) // 2 - int(val.GetValue())
+    except Exception as exc:
+        _log.debug("clock[%s]: timestamp latch failed (%s)", label, exc)
+        return None
 
 
 def _configure_freerun(
@@ -254,7 +349,6 @@ def _configure_freerun(
     _log.debug("freerun: ExposureTime %s", exposure_us)
     cam.ExposureTime.SetValue(exposure_us)
     _lock_image_processing(cam, gain_db=gain_db, label=label)
-    _set_newest_only_buffer(cam, label=label)
     _log.debug("freerun: done")
 
 
@@ -291,7 +385,6 @@ def _configure_primary(
     _log.debug("primary: ExposureTime %s", exposure_us)
     cam.ExposureTime.SetValue(exposure_us)
     _lock_image_processing(cam, gain_db=gain_db, label=label)
-    _set_newest_only_buffer(cam, label=label)
 
     # Line 1 (pin 4, white) — opto-isolated output — set as strobe
     _log.debug("primary: LineSelector Line1")
@@ -345,7 +438,6 @@ def _configure_secondary(
     _log.debug("secondary: ExposureTime %s", exposure_us)
     cam.ExposureTime.SetValue(exposure_us)
     _lock_image_processing(cam, gain_db=gain_db, label=label)
-    _set_newest_only_buffer(cam, label=label)
     # Reset any trigger delay left by a previous SpinView session.
     try:
         _log.debug("secondary: TriggerDelay 0")
@@ -423,6 +515,7 @@ class FlirCapture(BaseCapture):
         height: int = 1024,
         sync: bool = False,
         primary: str = "left",
+        buffer_mode: str = "OldestFirst",
     ):
         import PySpin  # noqa: F401 — raises ImportError if SDK not installed
 
@@ -445,6 +538,19 @@ class FlirCapture(BaseCapture):
         self._dropped: int = 0
         self._last_ts_left_ns: int | None = None
         self._last_ts_right_ns: int | None = None
+        # Timestamp pairing state — reset in start()
+        self._buffer_mode = buffer_mode  # "OldestFirst" (pair by time) or "NewestOnly"
+        self._buffer_mode_set: str | None = None
+        self._chunk_frame_id = {"left": False, "right": False}
+        self._clock_offset: dict[str, int | None] = {"left": None, "right": None}
+        self._clock_alignment = "none"
+        self._last_latch_ns = 0
+        self._timeouts = {"left": 0, "right": 0}
+        self._pairer = None
+        self._ready: deque = deque()
+        self._max_latency_ms = 0.0
+        self._last_latency_warn_ns = 0
+        self._frame_shape: tuple | None = None
 
     def start(self) -> None:
         import PySpin
@@ -520,6 +626,7 @@ class FlirCapture(BaseCapture):
             )
             _log.debug("start: configure secondary (%s)", sec_label)
             _configure_secondary(sec, self._exposure_us, self._gain_db, label=sec_label)
+            self._configure_streams()
             # Secondary must begin acquisition before primary sends its first trigger
             _log.debug("start: BeginAcquisition secondary")
             sec.BeginAcquisition()
@@ -531,6 +638,9 @@ class FlirCapture(BaseCapture):
                 _configure_freerun(
                     cam, self._fps_val, self._exposure_us, self._gain_db, label=label
                 )
+            # Chunk data / buffer mode must be set before either camera acquires.
+            self._configure_streams()
+            for label, cam in (("left", self._cam_left), ("right", self._cam_right)):
                 _log.debug("start: BeginAcquisition %s", label)
                 cam.BeginAcquisition()
 
@@ -565,7 +675,122 @@ class FlirCapture(BaseCapture):
         self._dropped = 0
         self._last_ts_left_ns = None
         self._last_ts_right_ns = None
+        self._start_pairing()
         _log.info("start: acquisition running")
+
+    # ------------------------------------------------------------------
+    # Sync: stream config, common clock, timestamp pairing
+    # ------------------------------------------------------------------
+
+    def _configure_streams(self) -> None:
+        """Buffer mode + chunk data for both cameras (before BeginAcquisition)."""
+        modes = []
+        for side, cam in (("left", self._cam_left), ("right", self._cam_right)):
+            modes.append(_set_stream_buffer(cam, self._buffer_mode, label=side))
+            self._chunk_frame_id[side] = _enable_chunk_data(cam, label=side)
+        self._buffer_mode_set = modes[0] if modes[0] == modes[1] else None
+        if self._buffer_mode == "OldestFirst" and self._buffer_mode_set != "OldestFirst":
+            _log.warning("buffer: OldestFirst unavailable (%s) — frames may be dropped", modes)
+
+    def _latch_clocks(self) -> bool:
+        offsets = {
+            side: _latch_clock_offset(cam, label=side)
+            for side, cam in (("left", self._cam_left), ("right", self._cam_right))
+        }
+        self._last_latch_ns = time.perf_counter_ns()
+        if offsets["left"] is None or offsets["right"] is None:
+            return False
+        self._clock_offset = offsets
+        self._clock_alignment = "latch"
+        return True
+
+    def _start_pairing(self) -> None:
+        from .sync import StereoPairer
+
+        period = int(1e9 / self._fps_val)
+        # A camera silent for 10 periods is treated as missing for those slots (so a
+        # dead / unplugged secondary still lets the primary stream with placeholders).
+        self._pairer = StereoPairer(
+            period, max_wait_ns=10 * period, max_fill_frames=int(10 * self._fps_val)
+        )
+        self._ready = deque()
+        self._timeouts = {"left": 0, "right": 0}
+        self._max_latency_ms = 0.0
+        self._clock_offset = {"left": None, "right": None}
+        self._clock_alignment = "none"
+        if not self._latch_clocks():
+            # Fallback: anchor each camera's clock at its first frame's arrival on the
+            # host.  Transfer latency is similar for both cameras, so this is usually
+            # within a few ms — fine for pairing at ≤ 60 fps, logged as such.
+            self._clock_alignment = "arrival"
+            _log.warning("clock: TimestampLatch unavailable — using first-frame arrival")
+        _log.info("clock: alignment=%s offsets=%s", self._clock_alignment, self._clock_offset)
+
+    def _timeout_ms(self, side: str) -> int:
+        """1 s normally; ~2 frame periods once a camera has timed out (dead camera)."""
+        if self._timeouts[side] == 0:
+            return 1000
+        return max(5, int(2000 / self._fps_val))
+
+    def _push(self, side: str, arr, ts_cam: int | None, frame_id: int | None) -> None:
+        from .sync import TaggedFrame
+
+        now = time.perf_counter_ns()
+        if ts_cam is None:
+            ts_cam = now  # no camera timestamp at all — fall back to arrival time
+        if self._clock_offset[side] is None:
+            self._clock_offset[side] = now - ts_cam  # "arrival" alignment
+        t_ns = ts_cam + self._clock_offset[side]
+        latency_ms = (now - t_ns) / 1e6
+        self._max_latency_ms = max(self._max_latency_ms, latency_ms)
+        if latency_ms > 1000 and now - self._last_latency_warn_ns > 5e9:
+            self._last_latency_warn_ns = now
+            _log.warning("buffer[%s]: host is %.0f ms behind the camera", side, latency_ms)
+        self._frame_shape = arr.shape
+        self._pairer.push(side, TaggedFrame(arr, t_ns, frame_id=frame_id, t_cam_ns=ts_cam))
+
+    def _to_capture_frame(self, slot) -> CaptureFrame:
+        left, right = slot.left, slot.right
+        ref = left.image if left is not None else right.image if right is not None else None
+        if ref is None:  # slot lost on both cameras: match the real (full-sensor) size
+            ref = np.zeros(self._frame_shape or (self._height, self._width, 3), dtype=np.uint8)
+        black = None
+        if left is None or right is None:
+            black = np.zeros_like(ref)
+            self._dropped += (left is None) + (right is None)
+        self._frame_idx = slot.index + 1
+        return CaptureFrame(
+            frame_left=left.image if left is not None else black,
+            frame_right=right.image if right is not None else black,
+            timestamp=slot.index / self._fps_val,
+            frame_index=slot.index,
+            hw_timestamp_left_ns=left.t_cam_ns if left is not None else None,
+            hw_timestamp_right_ns=right.t_cam_ns if right is not None else None,
+            dropped_frames=self._dropped,
+            frame_id_left=left.frame_id if left is not None else None,
+            frame_id_right=right.frame_id if right is not None else None,
+            t_left_ns=left.t_ns if left is not None else None,
+            t_right_ns=right.t_ns if right is not None else None,
+            valid_left=left is not None,
+            valid_right=right is not None,
+            clock_alignment=self._clock_alignment,
+        )
+
+    def sync_info(self) -> dict:
+        """Recording-level sync facts for ``<prefix>_sync.json``."""
+        p = self._pairer
+        return {
+            "hardware_sync": bool(self._sync),
+            "primary": self._primary,
+            "buffer_mode": self._buffer_mode_set or "unknown",
+            "buffer_count": STREAM_BUFFER_COUNT,
+            "chunk_frame_id": dict(self._chunk_frame_id),
+            "clock_offsets_ns": dict(self._clock_offset),
+            "unpaired_frames": dict(p.unpaired) if p else {},
+            "empty_slots": p.empty_slots if p else 0,
+            "skipped_slots": p.skipped_slots if p else 0,
+            "max_host_latency_ms": round(self._max_latency_ms, 1),
+        }
 
     def _warmup_white_balance(self, warmup_frames: int = 30) -> None:
         """Run continuous AWB briefly, then lock each camera's converged ratios.
@@ -774,8 +999,11 @@ class FlirCapture(BaseCapture):
     def read(self) -> CaptureFrame | None:
         import PySpin
 
-        def _acquire(cam) -> tuple[np.ndarray | None, int | None]:
-            """Return (bgr_array, hardware_timestamp_ns) or (None, None).
+        def _acquire(cam, timeout_ms: int = 1000):
+            """Return (bgr_array, hardware_timestamp_ns, frame_id) or (None, None, None).
+
+            The timestamp / frame id come from the chunk data when enabled (camera
+            exposure counter), else from the image header.
 
             img.Release() is called in a finally block so the camera buffer is
             always returned — even if conversion raises.  An unreleased buffer
@@ -799,11 +1027,23 @@ class FlirCapture(BaseCapture):
 
             img = None
             try:
-                img = cam.GetNextImage(1000)  # 1-second timeout
+                img = cam.GetNextImage(timeout_ms)
                 if img.IsIncomplete():
-                    return None, None
+                    return None, None, None  # a lost exposure — the pairer marks it
 
                 hw_ts = img.GetTimeStamp()  # camera internal clock, nanoseconds
+                frame_id = None
+                try:
+                    chunk = img.GetChunkData()
+                    frame_id = int(chunk.GetFrameID())
+                    chunk_ts = int(chunk.GetTimestamp())
+                    if chunk_ts:
+                        hw_ts = chunk_ts
+                except Exception:
+                    try:
+                        frame_id = int(img.GetFrameID())
+                    except Exception:
+                        frame_id = None
 
                 raw = img.GetNDArray()
                 if raw.ndim == 3:
@@ -843,10 +1083,10 @@ class FlirCapture(BaseCapture):
                     code = _bayer_map.get(fmt_name, cv2.COLOR_BAYER_BG2BGR)
                     arr = cv2.cvtColor(raw, code)
 
-                return arr, hw_ts
+                return arr, hw_ts, frame_id
 
             except PySpin.SpinnakerException:
-                return None, None
+                return None, None, None
             finally:
                 # Delete raw before releasing the image buffer.  raw is a
                 # NumPy array backed by the camera's DMA buffer; img.Release()
@@ -863,52 +1103,40 @@ class FlirCapture(BaseCapture):
                     except Exception:
                         pass
 
-        frame_l, ts_l = _acquire(self._cam_left)
-        frame_r, ts_r = _acquire(self._cam_right)
-
-        # Stop only if both cameras fail simultaneously.
-        # If only the secondary fails (e.g. sync cable unplugged) keep streaming
-        # from the primary with a black placeholder so the user can see the feed.
-        if frame_l is None and frame_r is None:
-            return None
-
-        if frame_l is None or frame_r is None:
-            # Build a same-size black placeholder for the missing camera
-            ref = frame_l if frame_l is not None else frame_r
-            placeholder = np.zeros_like(ref)
-            if frame_l is None:
-                frame_l, ts_l = placeholder, None
-            else:
-                frame_r, ts_r = placeholder, None
-
-        # Detect dropped frames: if the hw timestamp gap between consecutive
-        # deliveries exceeds 1.5× the nominal frame period, at least one frame
-        # was silently discarded by the NewestOnly stream buffer.
-        expected_ns = int(1_000_000_000 / self._fps_val)
-        for prev, cur in (
-            (self._last_ts_left_ns, ts_l),
-            (self._last_ts_right_ns, ts_r),
-        ):
-            if prev is not None and cur is not None and cur > prev:
-                gap = cur - prev
-                if gap > 1.5 * expected_ns:
-                    self._dropped += max(1, round(gap / expected_ns) - 1)
-                    break  # count once per frame pair, not once per camera
-        self._last_ts_left_ns = ts_l if ts_l is not None else self._last_ts_left_ns
-        self._last_ts_right_ns = ts_r if ts_r is not None else self._last_ts_right_ns
-
-        ts = self._frame_idx / self._fps_val
-        result = CaptureFrame(
-            frame_left=frame_l,
-            frame_right=frame_r,
-            timestamp=ts,
-            frame_index=self._frame_idx,
-            hw_timestamp_left_ns=ts_l,
-            hw_timestamp_right_ns=ts_r,
-            dropped_frames=self._dropped,
-        )
-        self._frame_idx += 1
-        return result
+        # Pull one frame from each camera per pass and pair them on the common
+        # clock.  A slot is returned as soon as it is decided; a camera that lost
+        # an exposure yields a black placeholder with valid_<side>=False, so the
+        # stream (and any recording) stays index-aligned with the frame period.
+        for _ in range(64):
+            if self._ready:
+                break
+            got_any = False
+            for side, cam in (("left", self._cam_left), ("right", self._cam_right)):
+                arr, ts, fid = _acquire(cam, self._timeout_ms(side))
+                if arr is None:
+                    self._timeouts[side] += 1
+                    continue
+                self._timeouts[side] = 0
+                got_any = True
+                self._push(side, arr, ts, fid)
+            if self._clock_alignment == "latch" and (
+                time.perf_counter_ns() - self._last_latch_ns > 10_000_000_000
+            ):
+                self._latch_clocks()  # track clock drift
+            self._ready.extend(self._pairer.pop_ready())
+            if not got_any and not self._ready:
+                # Both cameras silent: stop, as before (the worker ends the stream).
+                return None
+        if not self._ready:
+            self._ready.extend(self._pairer.flush())
+            if not self._ready:
+                return None
+        slot = self._ready.popleft()
+        if slot.left is not None:
+            self._last_ts_left_ns = slot.left.t_cam_ns
+        if slot.right is not None:
+            self._last_ts_right_ns = slot.right.t_cam_ns
+        return self._to_capture_frame(slot)
 
     @property
     def fps(self) -> float:

@@ -41,11 +41,14 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from app.capture.preprocess import PreprocessSettings
+
+from .board_widget import BoardConfigWidget
+from .intrinsics_widget import IntrinsicsSourceWidget
 from .viewer3d import COCO17_EDGES, SkeletonViewer3D
 from .workers import CaptureWorker
 
@@ -329,6 +332,7 @@ class CaptureTab(QWidget):
         # detection-confidence threshold to get its initial lock (see _POSE_CONF).
         self._pose_backend = None  # left-camera PoseBackend
         self._pose_backend_r = None  # right-camera PoseBackend
+        self._preprocess = PreprocessSettings()  # masks / ROI for live pose
         self._pose_calib: dict | None = None  # loaded calibration.yml as dict
         # Single in-flight pose-detection future, mirrors the ChArUco pattern.
         self._pose_future: _Future | None = None
@@ -404,6 +408,10 @@ class CaptureTab(QWidget):
         self._project_dir = path
         self._out_edit.setText(str(Path(path) / "capture"))
         self._calib_out_edit.setText(str(Path(path) / "calibration.yml"))
+
+    def set_preprocess(self, settings: PreprocessSettings) -> None:
+        """Receive masks / MediaPipe ROI; takes effect the next time live pose starts."""
+        self._preprocess = settings
 
     def session_state(self) -> dict:
         return {
@@ -804,89 +812,19 @@ class CaptureTab(QWidget):
         cols.setSpacing(10)
 
         # ---- Column 1: Board configuration ----
-        board_col = QGroupBox("Board Configuration")
-        board_col.setMinimumWidth(220)
+        board_col = QWidget()
+        board_col.setMinimumWidth(240)
         board_v = QVBoxLayout(board_col)
+        board_v.setContentsMargins(0, 0, 0, 0)
         board_v.setSpacing(4)
 
-        board_type_row = QHBoxLayout()
-        board_type_row.addWidget(QLabel("Type:"))
-        self._calib_board_combo = QComboBox()
-        self._calib_board_combo.addItems(["ChArUco (recommended)", "Chessboard"])
-        self._calib_board_combo.currentIndexChanged.connect(self._on_calib_board_type)
-        board_type_row.addWidget(self._calib_board_combo)
-        board_v.addLayout(board_type_row)
-
-        self._calib_board_stack = QStackedWidget()
-
-        charuco_w = QWidget()
-        cf = QFormLayout(charuco_w)
-        cf.setContentsMargins(0, 0, 0, 0)
-        cf.setSpacing(3)
-        self._calib_sq_x = QSpinBox()
-        self._calib_sq_x.setRange(3, 20)
-        self._calib_sq_x.setValue(5)
-        self._calib_sq_y = QSpinBox()
-        self._calib_sq_y.setRange(3, 20)
-        self._calib_sq_y.setValue(7)
-        self._calib_sq_size = QDoubleSpinBox()
-        self._calib_sq_size.setRange(0.001, 1.0)
-        self._calib_sq_size.setDecimals(4)  # before setValue → no rounding to 2 dp
-        self._calib_sq_size.setValue(0.04)
-        self._calib_sq_size.setSuffix(" m")
-        self._calib_mk_size = QDoubleSpinBox()
-        self._calib_mk_size.setRange(0.001, 1.0)
-        self._calib_mk_size.setDecimals(4)  # before setValue → keeps 0.024 (not 0.02)
-        self._calib_mk_size.setValue(0.024)
-        self._calib_mk_size.setSuffix(" m")
-        self._calib_aruco_dict = QComboBox()
-        self._calib_aruco_dict.addItems(
-            ["DICT_4X4_50", "DICT_4X4_100", "DICT_5X5_50", "DICT_6X6_250"]
+        # Recreate the board detector whenever the board changes, so editing (or
+        # loading a saved lab board) is live — no need to stop/restart the preview.
+        self._calib_board = BoardConfigWidget(
+            "Board Configuration", settings_key="capture/last_board"
         )
-        self._calib_aruco_dict.setCurrentText("DICT_6X6_250")
-        cf.addRow("Squares X:", self._calib_sq_x)
-        cf.addRow("Squares Y:", self._calib_sq_y)
-        cf.addRow("Square size:", self._calib_sq_size)
-        cf.addRow("Marker size:", self._calib_mk_size)
-        cf.addRow("ArUco dict:", self._calib_aruco_dict)
-        self._calib_board_stack.addWidget(charuco_w)
-
-        chess_w = QWidget()
-        chf = QFormLayout(chess_w)
-        chf.setContentsMargins(0, 0, 0, 0)
-        chf.setSpacing(3)
-        self._calib_chess_cols = QSpinBox()
-        self._calib_chess_cols.setRange(3, 20)
-        self._calib_chess_cols.setValue(9)
-        self._calib_chess_cols.setToolTip("Inner corner columns (total squares − 1)")
-        self._calib_chess_rows = QSpinBox()
-        self._calib_chess_rows.setRange(3, 20)
-        self._calib_chess_rows.setValue(6)
-        self._calib_chess_rows.setToolTip("Inner corner rows (total squares − 1)")
-        self._calib_chess_sq_size = QDoubleSpinBox()
-        self._calib_chess_sq_size.setRange(0.001, 1.0)
-        self._calib_chess_sq_size.setDecimals(4)  # before setValue → keeps 0.025
-        self._calib_chess_sq_size.setValue(0.025)
-        self._calib_chess_sq_size.setSuffix(" m")
-        chf.addRow("Cols (inner):", self._calib_chess_cols)
-        chf.addRow("Rows (inner):", self._calib_chess_rows)
-        chf.addRow("Square size:", self._calib_chess_sq_size)
-        self._calib_board_stack.addWidget(chess_w)
-        board_v.addWidget(self._calib_board_stack)
-
-        # Recreate the board detector whenever any parameter changes.
-        # This makes editing live — no need to stop/restart the preview.
-        for _sig in (
-            self._calib_sq_x.valueChanged,
-            self._calib_sq_y.valueChanged,
-            self._calib_sq_size.valueChanged,
-            self._calib_mk_size.valueChanged,
-            self._calib_aruco_dict.currentIndexChanged,
-            self._calib_chess_cols.valueChanged,
-            self._calib_chess_rows.valueChanged,
-            self._calib_chess_sq_size.valueChanged,
-        ):
-            _sig.connect(self._on_board_params_changed)
+        self._calib_board.changed.connect(self._on_board_params_changed)
+        board_v.addWidget(self._calib_board)
 
         # Lens / distortion model
         board_v.addSpacing(6)
@@ -909,6 +847,13 @@ class CaptureTab(QWidget):
         self._calib_lens_combo.setCurrentIndex(2)  # default Fisheye (the deployed rig)
         lens_row.addWidget(self._calib_lens_combo)
         board_v.addLayout(lens_row)
+
+        # Intrinsics: calibrate, or reuse a saved file and solve extrinsics only
+        self._calib_intrinsics = IntrinsicsSourceWidget(
+            calibration_provider=lambda: self._calib_saved_path
+        )
+        self._calib_intrinsics.lens_locked.connect(self._on_calib_lens_locked)
+        board_v.addWidget(self._calib_intrinsics)
 
         # Output path
         board_v.addSpacing(6)
@@ -1031,6 +976,21 @@ class CaptureTab(QWidget):
         )
         self._set_coord_btn.clicked.connect(self._on_set_coordinate_system)
         cap_v.addWidget(self._set_coord_btn)
+
+        # The floor board that defines the origin may differ from the calibration
+        # board (e.g. a large checkerboard on the floor, a small ChArUco for calibration).
+        self._origin_board_check = QCheckBox("Use a different board for the origin")
+        self._origin_board_check.setToolTip(
+            "Unchecked: the calibration board defines the origin.\n"
+            "Checked: detect and measure the board configured below instead."
+        )
+        self._origin_board = BoardConfigWidget(
+            "Origin board", settings_key="capture/last_origin_board"
+        )
+        self._origin_board.setVisible(False)
+        self._origin_board_check.toggled.connect(self._origin_board.setVisible)
+        cap_v.addWidget(self._origin_board_check)
+        cap_v.addWidget(self._origin_board)
 
         self._calib_progress_bar = QProgressBar()
         self._calib_progress_bar.setRange(0, 100)
@@ -1631,7 +1591,12 @@ class CaptureTab(QWidget):
         #   jitter (stdev) — timing noise; immune to steady crystal-clock drift
         #   mean offset    — non-zero means cameras are temporally misaligned
         #                    e.g. |mean| ≈ frame_period → secondary is one frame behind
-        signed_us = (frame.hw_timestamp_left_ns - frame.hw_timestamp_right_ns) / 1_000.0
+        aligned = frame.t_left_ns is not None and frame.t_right_ns is not None
+        if aligned:
+            # Host-aligned exposure times: the mean offset is now meaningful too.
+            signed_us = (frame.t_left_ns - frame.t_right_ns) / 1_000.0
+        else:
+            signed_us = (frame.hw_timestamp_left_ns - frame.hw_timestamp_right_ns) / 1_000.0
         self._sync_history.append(signed_us)
 
         if len(self._sync_history) < 2:
@@ -1657,14 +1622,40 @@ class CaptureTab(QWidget):
 
         jitter_str = f"{jitter_us / 1_000:.2f} ms" if jitter_us >= 1_000 else f"{jitter_us:.1f} µs"
 
-        self._sync_delta_label.setText(f"jitter {jitter_str}")
+        text = f"jitter {jitter_str}"
+        if aligned:
+            mean_us = statistics.mean(self._sync_history)
+            text += (
+                f" · offset {mean_us / 1_000:.2f} ms"
+                if abs(mean_us) >= 1_000
+                else (f" · offset {mean_us:.0f} µs")
+            )
+        self._sync_delta_label.setText(text)
         self._sync_delta_label.setStyleSheet(f"color:{color}; font-weight:bold;")
         self._sync_quality_label.setText(f"<span style='color:{color}'>{rating}</span>")
         self._sync_quality_label.setTextFormat(Qt.TextFormat.RichText)
 
     def _on_recording_finished(self, left_path: str, right_path: str) -> None:
         self._rec_status.setText(f"Saved: {Path(left_path).name}, {Path(right_path).name}")
+        self._show_recording_verdict(left_path, right_path)
         self.recording_saved.emit(left_path, right_path)
+
+    def _show_recording_verdict(self, left_path: str, right_path: str) -> None:
+        """Verify the just-saved recording (counts, gaps, slips) and show a verdict."""
+        try:
+            from app.capture.verify_recording import analyze, summary_line
+
+            rep = analyze(left_path, right_path)
+        except Exception as exc:  # verification must never break the capture UI
+            self._rec_status.setText(f"{self._rec_status.text()} — not verified ({exc})")
+            return
+        gaps = rep.get("invalid_left", 0) + rep.get("invalid_right", 0)
+        color = "#e74c3c" if not rep["passed"] else "#e67e22" if gaps else "#2ecc71"
+        self._rec_status.setTextFormat(Qt.TextFormat.RichText)
+        self._rec_status.setText(
+            f"Saved: {Path(left_path).name}, {Path(right_path).name}<br>"
+            f"<span style='color:{color}'>{summary_line(rep)}</span>"
+        )
 
     def _on_worker_finished(self, _result: object) -> None:
         self._worker = None
@@ -1959,6 +1950,14 @@ class CaptureTab(QWidget):
             min_detection_confidence=conf,
             min_tracking_confidence=conf,
         )
+        # Masks + square ROI from the Preprocessing tab.  The wrapper returns
+        # full-frame keypoints, so triangulate_frame_pair and the overlay are unaffected.
+        from app.pose2d.roi import wrap_backend  # noqa: PLC0415
+
+        self._pose_backend = wrap_backend(self._pose_backend, self._preprocess.pose_config("left"))
+        self._pose_backend_r = wrap_backend(
+            self._pose_backend_r, self._preprocess.pose_config("right")
+        )
 
         # Drop any prior smoothing state so a fresh stream starts clean.
         self._pose_filters = None
@@ -2223,27 +2222,20 @@ class CaptureTab(QWidget):
                 f"<span style='color:#e67e22'>⚠ Board config error: {exc}</span>"
             )
 
-    def _on_calib_board_type(self, idx: int) -> None:
-        self._calib_board_stack.setCurrentIndex(idx)
-        # Board-type change also counts as a parameter change.
-        self._on_board_params_changed()
-
     def _live_board_cfg(self) -> dict:
-        if self._calib_board_combo.currentIndex() == 0:
-            return {
-                "type": "charuco",
-                "squares_x": self._calib_sq_x.value(),
-                "squares_y": self._calib_sq_y.value(),
-                "square_size": self._calib_sq_size.value(),
-                "marker_size": self._calib_mk_size.value(),
-                "dictionary": self._calib_aruco_dict.currentText(),
-            }
-        return {
-            "type": "checkerboard",
-            "cols": self._calib_chess_cols.value(),
-            "rows": self._calib_chess_rows.value(),
-            "square_size": self._calib_chess_sq_size.value(),
-        }
+        return self._calib_board.board_cfg()
+
+    def _origin_board_cfg(self) -> dict | None:
+        """Board that defines the world origin, or None to use the calibration board."""
+        if self._origin_board_check.isChecked():
+            return self._origin_board.board_cfg()
+        return None
+
+    def _on_calib_lens_locked(self, index: int) -> None:
+        """Reused intrinsics fix the lens model; unlock when calibrating them."""
+        if index >= 0:
+            self._calib_lens_combo.setCurrentIndex(index)
+        self._calib_lens_combo.setEnabled(index < 0)
 
     # Shared inner pool — left and right detections run in parallel here.
     # OpenCV's ArUco/ChArUco detection releases the GIL during the C++ work,
@@ -2624,6 +2616,7 @@ class CaptureTab(QWidget):
             lens_model=self._calib_lens_combo.currentIndex(),
             all_det_l=list(self._calib_left_dets),
             all_det_r=list(self._calib_right_dets),
+            intrinsics_path=self._calib_intrinsics.intrinsics_path(),
         )
         self._calib_worker.finished.connect(self._calib_worker.deleteLater)
         self._calib_worker.progress.connect(self._on_calib_progress)
@@ -2710,6 +2703,7 @@ class CaptureTab(QWidget):
         # Calibration exists now → the floor coordinate system can be defined.
         self._calib_saved_path = out_path
         self._set_coord_btn.setEnabled(True)
+        self._calib_intrinsics.refresh_export()
         # The captures were consumed by this run — closing the panel no longer
         # needs a confirmation (until new captures are taken).
         self._calib_run_done = True
@@ -2775,13 +2769,29 @@ class CaptureTab(QWidget):
         from app.calib.stereo import load_calibration
 
         calib = load_calibration(self._calib_saved_path)
-        board = calib.get("board_cfg") or self._live_board_cfg()
+        origin_cfg = self._origin_board_cfg()
+        if origin_cfg is not None:
+            # A different floor board needs its own detector (type / dictionary may
+            # differ); the live calibration detector is left untouched.
+            try:
+                from app.calib.board import make_detector
+
+                detector = make_detector(origin_cfg)
+            except Exception as exc:
+                QMessageBox.warning(self, "Origin board config error", str(exc))
+                return
+            board = origin_cfg
+        else:
+            detector = self._detector
+            board = calib.get("board_cfg") or self._live_board_cfg()
         # board_squares maps BOTH cfg conventions (charuco squares_x/squares_y,
         # plain-checkerboard cols/rows) — reading squares_x directly yielded 0
         # for checkerboard calibrations and silently disabled the chessboard
         # detection strategy.
         sx, sy, ss = board_squares(board)
         self._coordsys_ctx = {
+            "detector": detector,
+            "board_cfg": board,
             "calib": calib,
             "sx": sx,
             "sy": sy,
@@ -2817,7 +2827,7 @@ class CaptureTab(QWidget):
         try:
             self._coordsys_future = self._detect_pool.submit(
                 CaptureTab._coordsys_job,
-                self._detector,
+                ctx.get("detector") or self._detector,
                 pairs,
                 ctx.get("calib"),
                 ctx.get("sx", 0),
@@ -2857,107 +2867,10 @@ class CaptureTab(QWidget):
         ss: float,
         fisheye: bool,
     ) -> dict:
-        """Pooled compute for 'Set coordinate system' (no Qt — runs off-thread).
+        """Pooled compute for 'Set coordinate system' (see ``estimate_world_frame``)."""
+        from app.calib.coordinate_system import estimate_world_frame
 
-        Returns {"wf": dict|None, "detail": str, "nodetect": bool, "error": str|None}.
-        """
-        from app.calib.coordinate_system import (
-            compute_world_frame,
-            compute_world_frame_monocular,
-            detect_chessboard_corners,
-            vote_world_frames,
-        )
-
-        def _ok(d) -> bool:
-            return d is not None and not getattr(d, "partial", False) and len(d.img_pts) >= 6
-
-        # Strategy 1 — ChArUco stereo on the first pair (IDs anchor orientation,
-        # stereo Kabsch has no planar ambiguity → one frame suffices).
-        if detector is not None:
-            try:
-                det_l, det_r = CaptureTab._detect_pair(detector, pairs[0][0], pairs[0][1])
-                if _ok(det_l) and _ok(det_r):
-                    wf = compute_world_frame(det_l, det_r, calib)
-                    detail = (
-                        f"ChArUco stereo — fit RMS {wf['fit_rms_m'] * 1000:.1f} mm "
-                        f"over {wf['n_corners']} corners"
-                    )
-                    return {"wf": wf, "detail": detail, "nodetect": False, "error": None}
-            except Exception:
-                pass  # fall through to chessboard
-
-        if not (sx >= 2 and sy >= 2 and ss > 0):
-            return {"wf": None, "detail": "", "nodetect": True, "error": None}
-
-        # Strategy 2 — chessboard.  Decide which camera sees the board from the
-        # first few pairs (left preferred — it IS the reference frame), then run
-        # monocular solvePnP on every frame and majority-vote the pose.
-        side = None
-        for fl, fr in pairs[:3]:
-            if detect_chessboard_corners(cv2.cvtColor(fl, cv2.COLOR_BGR2GRAY), sx, sy) is not None:
-                side = "left"
-                break
-            if detect_chessboard_corners(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), sx, sy) is not None:
-                side = "right"
-                break
-        if side is None:
-            return {"wf": None, "detail": "", "nodetect": True, "error": None}
-
-        cands = []
-        for fl, fr in pairs:
-            gray = cv2.cvtColor(fl if side == "left" else fr, cv2.COLOR_BGR2GRAY)
-            ip = detect_chessboard_corners(gray, sx, sy)
-            if ip is None:
-                continue
-            try:
-                if side == "left":
-                    cands.append(
-                        compute_world_frame_monocular(
-                            ip, calib["K1"], calib["D1"], sx, sy, ss, fisheye
-                        )
-                    )
-                else:
-                    cands.append(
-                        compute_world_frame_monocular(
-                            ip,
-                            calib["K2"],
-                            calib["D2"],
-                            sx,
-                            sy,
-                            ss,
-                            fisheye,
-                            cam_to_ref=(calib["R"], calib["T"]),
-                        )
-                    )
-            except ValueError:
-                continue  # bad frame (e.g. partial detection) — skip
-        if not cands:
-            return {"wf": None, "detail": "", "nodetect": True, "error": None}
-
-        try:
-            wf = vote_world_frames(cands)
-        except ValueError as exc:
-            return {"wf": None, "detail": "", "nodetect": False, "error": str(exc)}
-        detail = (
-            f"chessboard ({side} camera) — {wf['n_agree']}/{wf['n_votes']} frames agree, "
-            f"reproj RMS {wf['fit_rms_px']:.1f} px"
-            if "fit_rms_px" in wf
-            else f"chessboard ({side} camera) — {wf['n_agree']}/{wf['n_votes']} frames agree"
-        )
-        # Sanity readout: the floor normal should sit within the camera's tilt of
-        # camera-up (≈10–35° on a tripod-level rig).  ~90–120° = the flipped
-        # planar-PnP branch — should be impossible now (up-prior branch pick),
-        # but surface it loudly if it ever appears (e.g. exotic camera mounting).
-        up_deg = float(
-            np.degrees(np.arccos(np.clip(np.dot(wf["z_axis"], [0.0, -1.0, 0.0]), -1.0, 1.0)))
-        )
-        detail += f", floor-normal vs camera-up {up_deg:.0f}°"
-        if up_deg > 60.0:
-            detail += (
-                " — <b>WARNING: orientation looks wrong</b> (skeleton may lie flat); "
-                "verify the triad on the previews and re-set with the board less oblique"
-            )
-        return {"wf": wf, "detail": detail, "nodetect": False, "error": None}
+        return estimate_world_frame(detector, pairs, calib, sx, sy, ss, fisheye)
 
     def _on_coordsys_done(self, res: dict) -> None:
         """Apply the result of a 'Set coordinate system' job (GUI thread)."""
@@ -2989,6 +2902,10 @@ class CaptureTab(QWidget):
         if not self._calib_saved_path:
             return  # calibration vanished mid-flight — nothing to patch
 
+        # Record which board defined the origin (informational; readers ignore it).
+        board_cfg = (self._coordsys_ctx or {}).get("board_cfg")
+        if board_cfg:
+            wf = {**wf, "board_cfg": board_cfg}
         update_world_frame(self._calib_saved_path, wf)
 
         # Draw the axis triad on both previews (X red, Y green, Z blue); the
@@ -3034,23 +2951,10 @@ class CaptureTab(QWidget):
 
     @staticmethod
     def _project_world_axes(world_frame: dict, calib: dict) -> tuple[np.ndarray, np.ndarray]:
-        """Project the world-frame triad into both views → (px_left[4,2], px_right[4,2]).
+        """Project the world-frame triad into both views (see ``project_world_axes``)."""
+        from app.calib.coordinate_system import project_world_axes
 
-        The endpoints are fixed in camera-1 coords, so the result is constant for
-        a given (world_frame, calib) — compute once and reuse every frame.
-        """
-        from app.calib.coordinate_system import axis_endpoints_cam1
-        from app.recon3d.triangulate import project_points
-
-        fisheye = calib.get("lens_model", "standard") == "fisheye"
-        pts3d = axis_endpoints_cam1(world_frame)  # [4,3] in camera-1 coords
-        # Left camera: points already in camera-1 frame (R=I, t=0).
-        px_l = project_points(pts3d, calib["K1"], calib["D1"], np.eye(3), np.zeros(3), fisheye)
-        # Right camera: transform camera-1 → camera-2 via the stereo extrinsics.
-        px_r = project_points(
-            pts3d, calib["K2"], calib["D2"], calib["R"], calib["T"].reshape(3), fisheye
-        )
-        return px_l, px_r
+        return project_world_axes(world_frame, calib)
 
     def _refresh_world_axes_overlay(self) -> None:
         """Load the current calibration's world frame (if any) and cache the
@@ -3106,45 +3010,10 @@ class CaptureTab(QWidget):
 
     @staticmethod
     def _draw_axes(bgr: np.ndarray, px: np.ndarray) -> np.ndarray:
-        """Draw the [origin, +X, +Y, +Z] triad as thin, semi-transparent arrows.
+        """Draw the world-frame triad on *bgr* in place (see ``draw_axes``)."""
+        from app.calib.coordinate_system import draw_axes
 
-        Mutates *bgr* in place (every caller passes a private copy).  The alpha
-        blend is restricted to the triad's bounding box — blending the whole
-        1920×1200 frame every tick was a real cost, especially behind the
-        fullscreen up-scale.  Guards non-finite pixels (a point projected behind
-        the camera → inf/NaN) so it never raises inside the frame callback.
-        """
-        px = np.asarray(px, dtype=np.float64)
-        if not np.isfinite(px).all():
-            return bgr  # endpoint projects to infinity — skip the overlay this call
-        h, w = bgr.shape[:2]
-        m = 50  # margin for arrowheads, labels, line width
-        x0 = max(0, int(np.floor(px[:, 0].min())) - m)
-        y0 = max(0, int(np.floor(px[:, 1].min())) - m)
-        x1 = min(w, int(np.ceil(px[:, 0].max())) + m)
-        y1 = min(h, int(np.ceil(px[:, 1].max())) + m)
-        if x1 <= x0 or y1 <= y0:
-            return bgr  # triad entirely off-frame
-        roi = bgr[y0:y1, x0:x1]
-        # Draw on a copy of just the ROI, then alpha-blend it back: untouched
-        # pixels are identical so only the arrows/labels appear semi-transparent.
-        overlay = roi.copy()
-        o = (int(round(px[0, 0])) - x0, int(round(px[0, 1])) - y0)
-        # BGR: X=red, Y=green, Z=blue (matches the 3D viewer legend).
-        for i, (col, lab) in enumerate(
-            [((0, 0, 255), "X"), ((0, 255, 0), "Y"), ((255, 0, 0), "Z")], start=1
-        ):
-            p = (int(round(px[i, 0])) - x0, int(round(px[i, 1])) - y0)
-            cv2.arrowedLine(overlay, o, p, col, 2, cv2.LINE_AA, tipLength=0.2)
-            cv2.putText(overlay, lab, p, cv2.FONT_HERSHEY_SIMPLEX, 0.9, col, 2, cv2.LINE_AA)
-        cv2.circle(overlay, o, 4, (255, 255, 255), -1, cv2.LINE_AA)
-        alpha = 0.7  # a bit transparent
-        roi[:] = cv2.addWeighted(overlay, alpha, roi, 1.0 - alpha, 0.0)
-        return bgr
-
-    # ------------------------------------------------------------------
-    # Source factory
-    # ------------------------------------------------------------------
+        return draw_axes(bgr, px)
 
     def _build_source(self):
         if not _PYSPIN_AVAILABLE:

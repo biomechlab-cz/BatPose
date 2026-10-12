@@ -32,6 +32,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.capture.preprocess import PreprocessSettings
+
 from .error_dialog import show_worker_error
 from .pose2d_preview import Pose2DPreview, derive_pose2d_paths
 from .viewer3d import SkeletonViewer3D
@@ -95,7 +97,17 @@ class ReconTab(QWidget):
         self._left_meta_cache: dict = {}
         self._right_meta_cache: dict = {}
         self._base_fps: float = 30.0
+        # Masks + square MediaPipe ROI from the Preprocessing tab (pose2d input only).
+        self._preprocess = PreprocessSettings()
         self._setup_ui()
+
+    def set_preprocess(self, settings: PreprocessSettings) -> None:
+        """Receive the project's preprocessing settings (masks / MediaPipe ROI)."""
+        self._preprocess = settings
+
+    def video_paths(self) -> tuple[str, str]:
+        """Current (left, right) exercise video paths; empty strings when unset."""
+        return self._left_edit.text().strip(), self._right_edit.text().strip()
 
     def set_project_dir(self, path: str) -> None:
         self._project_dir = path
@@ -844,6 +856,22 @@ class ReconTab(QWidget):
             self._log_msg(f"✗  Calibration file not found: {calib}")
             ok = False
 
+        # Recording sync (timestamp sidecar) — informational, never blocks.
+        if ok:
+            try:
+                from app.capture.verify_recording import analyze, summary_line
+
+                rep = analyze(left, right)
+                if rep.get("format"):
+                    mark = "✓" if rep["passed"] else "⚠"
+                    self._log_msg(f"{mark}  Recording sync: {summary_line(rep)}")
+                    if rep.get("format") == "v2" and (
+                        rep.get("invalid_left") or rep.get("invalid_right")
+                    ):
+                        self._log_msg("   Missing-camera frames will be ignored for 3D.")
+            except Exception as e:  # sync check is best-effort
+                self._log_msg(f"⚠  Could not check recording sync: {e}")
+
         self._log_msg("─" * 50)
         if ok:
             self._log_msg("All checks passed — starting pipeline…")
@@ -885,6 +913,12 @@ class ReconTab(QWidget):
         )
 
         self._log_msg(f"\nStep 1/2: Extracting 2D poses (backend={backend_name})…")
+        pre_l = self._preprocess.pose_config("left")
+        pre_r = self._preprocess.pose_config("right")
+        for side, cfg in (("left", pre_l), ("right", pre_r)):
+            if not cfg.is_noop:
+                roi = f"ROI {cfg.roi[2]}×{cfg.roi[3]} px at {cfg.roi[:2]}" if cfg.roi else "no ROI"
+                self._log_msg(f"  Preprocessing {side}: {len(cfg.masks)} mask(s), {roi}")
         self._run_btn.setEnabled(False)
         self._cancel_btn.setEnabled(True)
         self._progress_bar.setValue(0)
@@ -896,6 +930,8 @@ class ReconTab(QWidget):
             out_right=out_right,
             backend_name=backend_name,
             num_poses=self._num_poses.value(),
+            preprocess_left=pre_l,
+            preprocess_right=pre_r,
         )
         self._pose2d_worker.progress.connect(self._on_progress)
         self._pose2d_worker.finished.connect(

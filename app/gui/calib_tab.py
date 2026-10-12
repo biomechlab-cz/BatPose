@@ -9,10 +9,12 @@ import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -20,15 +22,19 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
-    QStackedWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from app.capture.preprocess import PreprocessSettings
+
+from .board_widget import BoardConfigWidget
 from .error_dialog import show_worker_error
-from .workers import CalibWorker
+from .intrinsics_widget import IntrinsicsSourceWidget
+from .workers import CalibWorker, OriginWorker
 
 
 def _bgr_to_pixmap(bgr: np.ndarray, max_w: int = 320) -> QPixmap:
@@ -73,12 +79,23 @@ class CalibTab(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._worker: CalibWorker | None = None
+        self._origin_worker: OriginWorker | None = None
         self._project_dir: str | None = None
+        # Black-out masks from the Preprocessing tab (applied to board detection).
+        self._preprocess = PreprocessSettings()
         self._setup_ui()
 
     def set_project_dir(self, path: str) -> None:
         self._project_dir = path
         self._update_out_path()
+
+    def set_preprocess(self, settings: PreprocessSettings) -> None:
+        """Receive the project's preprocessing settings (masks / MediaPipe ROI)."""
+        self._preprocess = settings
+
+    def video_paths(self) -> tuple[str, str]:
+        """Current (left, right) calibration video paths; empty strings when unset."""
+        return self._left_edit.text().strip(), self._right_edit.text().strip()
 
     def _setup_ui(self) -> None:
         root = QHBoxLayout(self)
@@ -86,7 +103,11 @@ class CalibTab(QWidget):
         # ── Left: controls ───────────────────────────────────────────
         ctrl_panel = QWidget()
         ctrl_layout = QVBoxLayout(ctrl_panel)
-        ctrl_panel.setFixedWidth(340)
+        ctrl_scroll = QScrollArea()
+        ctrl_scroll.setWidgetResizable(True)
+        ctrl_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        ctrl_scroll.setFixedWidth(360)
+        ctrl_scroll.setWidget(ctrl_panel)
 
         # Video inputs
         vid_group = QGroupBox("Source Videos")
@@ -126,83 +147,18 @@ class CalibTab(QWidget):
 
         ctrl_layout.addWidget(vid_group)
 
-        # Board configuration
-        board_group = QGroupBox("Board Configuration")
-        board_layout = QVBoxLayout(board_group)
-
-        board_type_row = QHBoxLayout()
-        board_type_row.addWidget(QLabel("Board type:"))
-        self._board_combo = QComboBox()
-        self._board_combo.addItems(["ChArUco (recommended)", "Chessboard"])
-        self._board_combo.currentIndexChanged.connect(self._on_board_type_changed)
-        board_type_row.addWidget(self._board_combo)
-        board_layout.addLayout(board_type_row)
-
-        # Stacked params
-        self._board_stack = QStackedWidget()
-
-        # ChArUco params
-        charuco_widget = QWidget()
-        cform = QFormLayout(charuco_widget)
-        self._sq_x = QSpinBox()
-        self._sq_x.setRange(3, 20)
-        self._sq_x.setValue(5)
-        self._sq_y = QSpinBox()
-        self._sq_y.setRange(3, 20)
-        self._sq_y.setValue(7)
-        self._sq_size = QDoubleSpinBox()
-        self._sq_size.setRange(0.001, 1.0)
-        self._sq_size.setDecimals(4)  # before setValue → no rounding to 2 dp
-        self._sq_size.setValue(0.04)
-        self._sq_size.setSuffix(" m")
-        self._mk_size = QDoubleSpinBox()
-        self._mk_size.setRange(0.001, 1.0)
-        self._mk_size.setDecimals(4)  # before setValue → keeps 0.024 (not 0.02)
-        self._mk_size.setValue(0.024)
-        self._mk_size.setSuffix(" m")
-        self._aruco_dict = QComboBox()
-        self._aruco_dict.addItems(["DICT_4X4_50", "DICT_4X4_100", "DICT_5X5_50", "DICT_6X6_250"])
-        self._aruco_dict.setCurrentText("DICT_6X6_250")
-        cform.addRow("Squares X:", self._sq_x)
-        cform.addRow("Squares Y:", self._sq_y)
-        cform.addRow("Square size:", self._sq_size)
-        cform.addRow("Marker size:", self._mk_size)
-        cform.addRow("ArUco dict:", self._aruco_dict)
-        self._board_stack.addWidget(charuco_widget)
-
-        # Chessboard params
-        chess_widget = QWidget()
-        chform = QFormLayout(chess_widget)
-        self._chess_cols = QSpinBox()
-        self._chess_cols.setRange(3, 20)
-        self._chess_cols.setValue(9)
-        self._chess_rows = QSpinBox()
-        self._chess_rows.setRange(3, 20)
-        self._chess_rows.setValue(6)
-        self._chess_sq_size = QDoubleSpinBox()
-        self._chess_sq_size.setRange(0.001, 1.0)
-        self._chess_sq_size.setDecimals(4)  # before setValue → keeps 0.025
-        self._chess_sq_size.setValue(0.025)
-        self._chess_sq_size.setSuffix(" m")
-        self._chess_cols.setToolTip(
-            "Number of inner (non-border) corner columns.\n"
-            "A 9-column printed board has 8 inner corners."
+        # Board configuration (shared widget with the board library)
+        self._board = BoardConfigWidget(
+            "Board Configuration", settings_key="calibration/last_board"
         )
-        self._chess_rows.setToolTip(
-            "Number of inner (non-border) corner rows.\nA 7-row printed board has 6 inner corners."
-        )
-        chform.addRow("Columns (inner):", self._chess_cols)
-        chform.addRow("Rows (inner):", self._chess_rows)
-        chform.addRow("Square size:", self._chess_sq_size)
-        self._board_stack.addWidget(chess_widget)
-
-        board_layout.addWidget(self._board_stack)
+        ctrl_layout.addWidget(self._board)
 
         # Lens / distortion model — must match the physical lens or the saved
         # calibration silently poisons reconstruction (a fisheye rig calibrated
         # as pinhole undistorts to garbage rays).
-        lens_row = QHBoxLayout()
-        lens_row.addWidget(QLabel("Lens:"))
+        lens_group = QGroupBox("Lens")
+        lens_row = QHBoxLayout(lens_group)
+        lens_row.addWidget(QLabel("Model:"))
         self._lens_combo = QComboBox()
         self._lens_combo.addItems(
             [
@@ -219,8 +175,12 @@ class CalibTab(QWidget):
         )
         self._lens_combo.setCurrentIndex(2)  # default Fisheye (the deployed rig)
         lens_row.addWidget(self._lens_combo)
-        board_layout.addLayout(lens_row)
-        ctrl_layout.addWidget(board_group)
+        ctrl_layout.addWidget(lens_group)
+
+        # Intrinsics: calibrate, or reuse a saved file and solve extrinsics only
+        self._intrinsics = IntrinsicsSourceWidget(calibration_provider=self._current_output_path)
+        self._intrinsics.lens_locked.connect(self._on_lens_locked)
+        ctrl_layout.addWidget(self._intrinsics)
 
         # Frame selection options
         frame_group = QGroupBox("Frame Selection")
@@ -240,6 +200,7 @@ class CalibTab(QWidget):
         oform = QFormLayout(out_group)
         self._out_edit = QLineEdit("calibration.yml")
         self._out_edit.textChanged.connect(self._validate_inputs)
+        self._out_edit.textChanged.connect(lambda _t: self._intrinsics.refresh_export())
         btn_out = QPushButton("…")
         btn_out.setFixedWidth(30)
         btn_out.clicked.connect(self._browse_output)
@@ -248,6 +209,66 @@ class CalibTab(QWidget):
         row_out.addWidget(btn_out)
         oform.addRow("Save to:", row_out)
         ctrl_layout.addWidget(out_group)
+
+        # World origin from recorded video (offline alternative to the live
+        # "Set coordinate system" in the Capture tab).
+        origin_group = QGroupBox("World origin (optional)")
+        origin_v = QVBoxLayout(origin_group)
+        origin_hint = QLabel(
+            "Lay a board flat on the floor, record it, and set the origin from that "
+            "footage: centre of the board, X along its long side, Z up."
+        )
+        origin_hint.setWordWrap(True)
+        origin_hint.setStyleSheet("color: #888; font-size: 10px;")
+        origin_v.addWidget(origin_hint)
+        self._origin_other_videos = QCheckBox("Use other videos than the calibration videos")
+        origin_v.addWidget(self._origin_other_videos)
+        self._origin_videos = QWidget()
+        ov_form = QFormLayout(self._origin_videos)
+        ov_form.setContentsMargins(0, 0, 0, 0)
+        self._origin_left_edit = QLineEdit()
+        self._origin_left_edit.setPlaceholderText("left floor-board video…")
+        self._origin_right_edit = QLineEdit()
+        self._origin_right_edit.setPlaceholderText("right floor-board video…")
+        for label, edit in (("Left:", self._origin_left_edit), ("Right:", self._origin_right_edit)):
+            row = QHBoxLayout()
+            row.addWidget(edit)
+            btn = QPushButton("…")
+            btn.setFixedWidth(30)
+            btn.clicked.connect(lambda _c=False, e=edit: self._browse_video(e))
+            row.addWidget(btn)
+            ov_form.addRow(label, row)
+            edit.textChanged.connect(self._update_origin_button)
+        self._origin_videos.setVisible(False)
+        self._origin_other_videos.toggled.connect(self._origin_videos.setVisible)
+        self._origin_other_videos.toggled.connect(self._update_origin_button)
+        origin_v.addWidget(self._origin_videos)
+        start_row = QHBoxLayout()
+        start_row.addWidget(QLabel("Start at:"))
+        self._origin_start = QDoubleSpinBox()
+        self._origin_start.setRange(0.0, 36000.0)
+        self._origin_start.setDecimals(1)
+        self._origin_start.setSuffix(" s")
+        self._origin_start.setToolTip("Time in the video where the board lies still on the floor")
+        start_row.addWidget(self._origin_start)
+        start_row.addStretch()
+        origin_v.addLayout(start_row)
+        self._origin_board_check = QCheckBox("Use a different board for the origin")
+        self._origin_board = BoardConfigWidget(
+            "Origin board", settings_key="calibration/last_origin_board"
+        )
+        self._origin_board.setVisible(False)
+        self._origin_board_check.toggled.connect(self._origin_board.setVisible)
+        origin_v.addWidget(self._origin_board_check)
+        origin_v.addWidget(self._origin_board)
+        self._origin_btn = QPushButton("Set origin from video")
+        self._origin_btn.setEnabled(False)
+        self._origin_btn.clicked.connect(self._on_set_origin)
+        origin_v.addWidget(self._origin_btn)
+        ctrl_layout.addWidget(origin_group)
+        self._out_edit.textChanged.connect(self._update_origin_button)
+        self._left_edit.textChanged.connect(self._update_origin_button)
+        self._right_edit.textChanged.connect(self._update_origin_button)
 
         ctrl_layout.addStretch()
 
@@ -270,7 +291,7 @@ class CalibTab(QWidget):
         self._progress_bar.setValue(0)
         ctrl_layout.addWidget(self._progress_bar)
 
-        root.addWidget(ctrl_panel)
+        root.addWidget(ctrl_scroll)
 
         # ── Right: results log + frame preview ───────────────────────
         right_panel = QWidget()
@@ -302,14 +323,6 @@ class CalibTab(QWidget):
 
         root.addWidget(right_panel, 1)
 
-    def _on_board_type_changed(self, idx: int) -> None:
-        self._board_stack.setCurrentIndex(idx)
-        if idx == 1:
-            # Reset to sensible chessboard defaults when switching to Chessboard mode
-            self._chess_cols.setValue(8)
-            self._chess_rows.setValue(6)
-            self._chess_sq_size.setValue(0.05)
-
     def _validate_inputs(self) -> None:
         """Enable Run button only when all required paths are non-empty and exist."""
         left = self._left_edit.text().strip()
@@ -325,7 +338,8 @@ class CalibTab(QWidget):
         self._right_status.setText("✓" if right_ok else "✗")
         self._right_status.setStyleSheet("color: green;" if right_ok else "color: red;")
 
-        all_ok = left_ok and right_ok and out_ok
+        intr_ok = self._intrinsics.is_ready()
+        all_ok = left_ok and right_ok and out_ok and intr_ok
         self._run_btn.setEnabled(all_ok)
         if all_ok:
             self._run_btn.setToolTip("")
@@ -337,6 +351,8 @@ class CalibTab(QWidget):
                 missing.append("right video")
             if not out_ok:
                 missing.append("output path")
+            if not intr_ok:
+                missing.append("intrinsics file")
             self._run_btn.setToolTip(f"Still needed: {', '.join(missing)}")
 
     def _browse_video(self, edit: QLineEdit) -> None:
@@ -366,22 +382,18 @@ class CalibTab(QWidget):
             self._out_edit.setText(default)
 
     def _board_cfg(self) -> dict:
-        if self._board_combo.currentIndex() == 0:
-            return {
-                "type": "charuco",
-                "squares_x": self._sq_x.value(),
-                "squares_y": self._sq_y.value(),
-                "square_size": self._sq_size.value(),
-                "marker_size": self._mk_size.value(),
-                "dictionary": self._aruco_dict.currentText(),
-            }
-        else:
-            return {
-                "type": "checkerboard",
-                "cols": self._chess_cols.value(),
-                "rows": self._chess_rows.value(),
-                "square_size": self._chess_sq_size.value(),
-            }
+        return self._board.board_cfg()
+
+    def _current_output_path(self) -> str | None:
+        edit = getattr(self, "_out_edit", None)  # created after the intrinsics widget
+        return edit.text().strip() if edit is not None else None
+
+    def _on_lens_locked(self, index: int) -> None:
+        """Reused intrinsics fix the lens model; unlock when calibrating them."""
+        if index >= 0:
+            self._lens_combo.setCurrentIndex(index)
+        self._lens_combo.setEnabled(index < 0)
+        self._validate_inputs()
 
     def _on_run(self) -> None:
         left = self._left_edit.text().strip()
@@ -394,6 +406,16 @@ class CalibTab(QWidget):
 
         self._log.clear()
         self._log_msg(f"Starting calibration…\nLeft:  {left}\nRight: {right}\nOutput: {out}\n")
+        intrinsics_path = self._intrinsics.intrinsics_path()
+        if intrinsics_path:
+            self._log_msg(f"Reusing intrinsics from {intrinsics_path} (extrinsics only)\n")
+        masks_l = self._preprocess.calibration_masks("left")
+        masks_r = self._preprocess.calibration_masks("right")
+        if masks_l or masks_r:
+            self._log_msg(
+                f"Masking board detection: {len(masks_l)} left / {len(masks_r)} right "
+                "rectangle(s) (Preprocessing tab)\n"
+            )
         self._run_btn.setEnabled(False)
         self._cancel_btn.setEnabled(True)
         self._progress_bar.setValue(0)
@@ -406,6 +428,9 @@ class CalibTab(QWidget):
             max_frames=self._max_frames.value(),
             sample_every=self._sample_every.value(),
             lens_model=self._lens_combo.currentIndex(),
+            masks_left=masks_l,
+            masks_right=masks_r,
+            intrinsics_path=intrinsics_path,
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished.connect(self._on_finished)
@@ -502,6 +527,8 @@ class CalibTab(QWidget):
         except Exception as e:
             self._log_msg(f"\nSaved: {out_path} (could not load metrics: {e})")
 
+        self._intrinsics.refresh_export()
+        self._update_origin_button()
         self.calibration_saved.emit(out_path)
 
     def _on_error(self, msg: str) -> None:
@@ -512,7 +539,7 @@ class CalibTab(QWidget):
         self._log_msg(f"\nError: {msg}")
 
         if "no valid paired frames" in msg.lower():
-            board_type = "ChArUco" if self._board_combo.currentIndex() == 0 else "Chessboard"
+            board_type = "ChArUco" if self._board_cfg()["type"] == "charuco" else "Chessboard"
             QMessageBox.warning(
                 self,
                 "Calibration failed \u2014 no patterns detected",
@@ -546,6 +573,82 @@ class CalibTab(QWidget):
             )
         else:
             show_worker_error(self, msg, context="Calibration")
+
+    # ── World origin from video ──────────────────────────────────────
+
+    def _origin_video_paths(self) -> tuple[str, str]:
+        if self._origin_other_videos.isChecked():
+            return self._origin_left_edit.text().strip(), self._origin_right_edit.text().strip()
+        return self.video_paths()
+
+    def _update_origin_button(self, *_args) -> None:
+        left, right = self._origin_video_paths()
+        calib = self._out_edit.text().strip()
+        ready = (
+            bool(left)
+            and bool(right)
+            and Path(left).is_file()
+            and Path(right).is_file()
+            and bool(calib)
+            and Path(calib).is_file()
+            and self._worker is None
+            and self._origin_worker is None
+        )
+        self._origin_btn.setEnabled(ready)
+        self._origin_btn.setToolTip(
+            "" if ready else "Needs a saved calibration (Output) and both floor-board videos."
+        )
+
+    def _on_set_origin(self) -> None:
+        left, right = self._origin_video_paths()
+        calib = self._out_edit.text().strip()
+        board = self._origin_board.board_cfg() if self._origin_board_check.isChecked() else None
+        self._log_msg(
+            f"\nSetting world origin from {Path(left).name} / {Path(right).name} "
+            f"at {self._origin_start.value():.1f} s…"
+        )
+        self._origin_worker = OriginWorker(
+            video_left=left,
+            video_right=right,
+            calib_path=calib,
+            board_cfg=board,
+            start_s=self._origin_start.value(),
+            masks_left=self._preprocess.calibration_masks("left"),
+            masks_right=self._preprocess.calibration_masks("right"),
+        )
+        self._origin_worker.progress.connect(self._on_progress)
+        self._origin_worker.finished.connect(self._on_origin_finished)
+        self._origin_worker.error.connect(self._on_origin_error)
+        self._update_origin_button()
+        self._origin_worker.start()
+
+    def _on_origin_finished(self, res: object) -> None:
+        self._origin_worker = None
+        self._update_origin_button()
+        if not isinstance(res, dict):
+            self._log_msg("Origin: cancelled.")
+            return
+        if res.get("wf") is None:
+            if res.get("error"):
+                self._log_msg(f"Origin: pose estimation failed — {res['error']}")
+            else:
+                self._log_msg(
+                    "Origin: board not detected in either camera.\n"
+                    "  • Lay it flat where at least one camera sees the whole board.\n"
+                    "  • Check the board settings (or 'Use a different board').\n"
+                    "  • Try another start time where the board is still and unblurred."
+                )
+            return
+        self._log.append(f"<b>✓ World origin saved</b> — {res.get('detail', '')}")
+        if res.get("preview") is not None:
+            self._on_frame_ready(res["preview"])
+        self.calibration_saved.emit(self._out_edit.text().strip())
+
+    def _on_origin_error(self, msg: str) -> None:
+        self._origin_worker = None
+        self._update_origin_button()
+        self._log_msg(f"\nOrigin error: {msg}")
+        show_worker_error(self, msg, context="World origin")
 
     def _on_frame_ready(self, frames: tuple) -> None:
         """Display annotated left/right frame pair in the preview labels."""

@@ -455,6 +455,24 @@ def _intersect_stereo_points(
     return obj_pts, img_l, img_r
 
 
+def _fixed_kd(intr: dict, fisheye: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """K1, D1, K2, D2 from saved intrinsics, shaped for the pinhole or fisheye solver."""
+    if (intr.get("lens_model") == "fisheye") != fisheye:
+        want = "fisheye" if fisheye else "pinhole (standard / wide-angle)"
+        raise ValueError(f"Saved intrinsics are not {want} — pick a matching lens model.")
+    K1 = np.array(intr["K1"], dtype=np.float64).reshape(3, 3)
+    K2 = np.array(intr["K2"], dtype=np.float64).reshape(3, 3)
+    if fisheye:
+        D1 = np.array(intr["D1"], dtype=np.float64).reshape(-1, 1)
+        D2 = np.array(intr["D2"], dtype=np.float64).reshape(-1, 1)
+        if D1.size != 4 or D2.size != 4:
+            raise ValueError("Fisheye intrinsics need 4 distortion coefficients.")
+    else:
+        D1 = np.array(intr["D1"], dtype=np.float64).reshape(1, -1)
+        D2 = np.array(intr["D2"], dtype=np.float64).reshape(1, -1)
+    return K1, D1, K2, D2
+
+
 def calibrate_stereo(
     selections: list[FrameSelection],
     img_size: tuple[int, int],
@@ -464,6 +482,7 @@ def calibrate_stereo(
     all_det_l: list | None = None,
     all_det_r: list | None = None,
     intrinsics_flags: int = 0,
+    fixed_intrinsics: dict | None = None,
 ) -> dict[str, Any]:
     """
     Run stereo calibration from a list of FrameSelection objects.
@@ -487,9 +506,13 @@ def calibrate_stereo(
         all_det_r: all right-camera DetectionResult objects (including non-paired)
         intrinsics_flags: extra cv2.calibrateCamera flags (e.g.
                           cv2.CALIB_RATIONAL_MODEL for severely wide-angle lenses)
+        fixed_intrinsics: saved intrinsics (``app.calib.intrinsics.load_intrinsics``).
+                          When given, per-camera calibration is skipped and only the
+                          extrinsics are solved (CALIB_FIX_INTRINSIC).
 
     Returns:
-        Dict with K1, D1, K2, D2, R, T, E, F, rms, n_frames, image_size
+        Dict with K1, D1, K2, D2, R, T, E, F, rms, rms_left, rms_right, n_frames,
+        image_size
     """
     w, h = img_size
     if w <= 0 or h <= 0:
@@ -534,7 +557,18 @@ def calibrate_stereo(
         and len(all_det_r) > len(selections)
     )
 
-    if use_two_phase:
+    rms_l = rms_r = None
+    if fixed_intrinsics is not None:
+        K1, D1, K2, D2 = _fixed_kd(fixed_intrinsics, fisheye=False)
+        rms_l, rms_r = fixed_intrinsics.get("rms_left"), fixed_intrinsics.get("rms_right")
+        if progress_cb:
+            progress_cb(
+                55,
+                f"Intrinsics fixed from {Path(fixed_intrinsics.get('source', '?')).name} — "
+                f"calibrating extrinsics from {len(selections)} stereo pairs…",
+            )
+        stereo_flags = cv2.CALIB_FIX_INTRINSIC
+    elif use_two_phase:
         # Subsample per-camera detections by spatial coverage to a manageable
         # size. With wide-angle lenses, hundreds of frames make the LM optimizer
         # crawl; ~80 well-distributed frames give equivalent intrinsics in seconds.
@@ -552,7 +586,7 @@ def calibrate_stereo(
                 f"Two-phase calibration: Phase 1 — left intrinsics from "
                 f"{len(obj_l)} of {len(all_det_l)} frames…",
             )
-        _, K1, D1, _, _ = _calibrate_camera_cancellable(
+        rms_l, K1, D1, _, _ = _calibrate_camera_cancellable(
             obj_l,
             ipts_l,
             img_size,
@@ -570,7 +604,7 @@ def calibrate_stereo(
                 f"Two-phase calibration: Phase 1 — right intrinsics from "
                 f"{len(obj_r)} of {len(all_det_r)} frames…",
             )
-        _, K2, D2, _, _ = _calibrate_camera_cancellable(
+        rms_r, K2, D2, _, _ = _calibrate_camera_cancellable(
             obj_r,
             ipts_r,
             img_size,
@@ -592,7 +626,7 @@ def calibrate_stereo(
         if progress_cb:
             progress_cb(20, "Calibrating left camera…")
 
-        _, K1, D1, _, _ = _calibrate_camera_cancellable(
+        rms_l, K1, D1, _, _ = _calibrate_camera_cancellable(
             obj_pts_all,
             img_pts_l_all,
             img_size,
@@ -604,7 +638,7 @@ def calibrate_stereo(
         if progress_cb:
             progress_cb(40, "Calibrating right camera…")
 
-        _, K2, D2, _, _ = _calibrate_camera_cancellable(
+        rms_r, K2, D2, _, _ = _calibrate_camera_cancellable(
             obj_pts_all,
             img_pts_r_all,
             img_size,
@@ -649,6 +683,8 @@ def calibrate_stereo(
         "E": E,
         "F": F,
         "rms": float(rms),
+        "rms_left": None if rms_l is None else float(rms_l),
+        "rms_right": None if rms_r is None else float(rms_r),
         "n_frames": len(selections),
         "image_size": list(img_size),
     }
@@ -661,6 +697,7 @@ def calibrate_stereo_fisheye(
     cancel_check: Callable[[], bool] | None = None,
     all_det_l: list | None = None,
     all_det_r: list | None = None,
+    fixed_intrinsics: dict | None = None,
 ) -> dict[str, Any]:
     """
     Run stereo calibration using OpenCV's fisheye camera model.
@@ -675,6 +712,9 @@ def calibrate_stereo_fisheye(
     whether the other camera saw the board) and only extrinsics use the
     stereo pairs.  This is the recommended workflow for fisheye stereo
     because the per-camera FOV overlap is small.
+
+    *fixed_intrinsics* (``app.calib.intrinsics.load_intrinsics``) skips the
+    per-camera calibration and solves only the extrinsics.
 
     Returns the same dict schema as calibrate_stereo so callers are
     interchangeable; D1/D2 will be (4,) fisheye coefficients.
@@ -880,7 +920,17 @@ def calibrate_stereo_fisheye(
         and len(all_det_r) > len(valid_both)
     )
 
-    if use_two_phase:
+    if fixed_intrinsics is not None:
+        K1, D1, K2, D2 = _fixed_kd(fixed_intrinsics, fisheye=True)
+        rms_l = fixed_intrinsics.get("rms_left")
+        rms_r = fixed_intrinsics.get("rms_right")
+        if progress_cb:
+            progress_cb(
+                40,
+                f"Intrinsics fixed from {Path(fixed_intrinsics.get('source', '?')).name} — "
+                f"calibrating extrinsics from {len(obj_pts)} stereo pairs…",
+            )
+    elif use_two_phase:
         K1, D1, rms_l = _fisheye_intrinsics_from_dets(all_det_l, "left", 20)
         if cancel_check and cancel_check():
             raise RuntimeError("Cancelled")
@@ -940,7 +990,8 @@ def calibrate_stereo_fisheye(
         raise RuntimeError("Cancelled")
 
     if progress_cb:
-        progress_cb(60, f"Fisheye: right RMS={rms_r:.3f}px — stereo calibration…")
+        right = "fixed" if rms_r is None else f"{rms_r:.3f}px"
+        progress_cb(60, f"Fisheye: right RMS={right} — stereo calibration…")
 
     # ── cv2.fisheye.stereoCalibrate defensive prep ──────────────────────────
     # The OpenCV Python binding for fisheye.stereoCalibrate is notoriously
@@ -1086,6 +1137,8 @@ def calibrate_stereo_fisheye(
         "E": E,
         "F": F,
         "rms": float(rms),
+        "rms_left": None if rms_l is None else float(rms_l),
+        "rms_right": None if rms_r is None else float(rms_r),
         "n_frames": len(obj_pts),  # actual frames used (after degenerate-frame filter)
         "image_size": list(img_size),
         "lens_model": "fisheye",
@@ -1107,9 +1160,17 @@ def run_calibration_pipeline(
     scan_cb: Callable | None = None,
     intrinsics_flags: int = 0,
     lens_model: str = "standard",
+    masks_left: tuple | list = (),
+    masks_right: tuple | list = (),
+    fixed_intrinsics: dict | None = None,
 ) -> str | None:
     """
     Full calibration pipeline: frame extraction → stereo calibration → save.
+
+    *masks_left* / *masks_right* are full-frame (x, y, w, h) rectangles blacked out
+    before board detection (see ``extract_calibration_frames``).  *fixed_intrinsics*
+    (``app.calib.intrinsics.load_intrinsics``) reuses saved intrinsics and solves only
+    the extrinsics; the saved file is still a complete calibration.yml.
 
     Args:
         video_left: path to left camera video
@@ -1168,6 +1229,8 @@ def run_calibration_pipeline(
         scan_cb=scan_cb,
         all_det_l_out=all_det_l,
         all_det_r_out=all_det_r,
+        masks_left=masks_left,
+        masks_right=masks_right,
     )
 
     if cancel_check and cancel_check():
@@ -1183,6 +1246,17 @@ def run_calibration_pipeline(
     h, w = selections[0].frame_left.shape[:2]
     img_size = (w, h)
 
+    if fixed_intrinsics is not None:
+        from .intrinsics import check_compatible
+
+        if lens_model == "fisheye":
+            family = "fisheye"
+        elif intrinsics_flags & cv2.CALIB_RATIONAL_MODEL:
+            family = "wide-angle"
+        else:
+            family = "standard"
+        check_compatible(fixed_intrinsics, img_size, family)
+
     if lens_model == "fisheye":
         # Fisheye rigs MUST go through the θ-based model — calibrate_stereo's
         # pinhole polynomial breaks down at ≥150° FOV and the resulting yml
@@ -1194,6 +1268,7 @@ def run_calibration_pipeline(
             cancel_check=cancel_check,
             all_det_l=all_det_l,
             all_det_r=all_det_r,
+            fixed_intrinsics=fixed_intrinsics,
         )
     else:
         calib_data = calibrate_stereo(
@@ -1204,7 +1279,10 @@ def run_calibration_pipeline(
             all_det_l=all_det_l,
             all_det_r=all_det_r,
             intrinsics_flags=intrinsics_flags,
+            fixed_intrinsics=fixed_intrinsics,
         )
+    if fixed_intrinsics is not None:
+        calib_data["intrinsics_source"] = fixed_intrinsics.get("source")
 
     if cancel_check and cancel_check():
         return None
@@ -1220,6 +1298,8 @@ def save_calibration(calib_data: dict, board_cfg: dict, output_path: str) -> Non
     def _to_list(v: Any) -> Any:
         if isinstance(v, np.ndarray):
             return v.tolist()
+        if isinstance(v, tuple):  # load_calibration returns image_size as a tuple
+            return list(v)
         return v
 
     out = {
@@ -1243,6 +1323,13 @@ def save_calibration(calib_data: dict, board_cfg: dict, output_path: str) -> Non
             "n_frames_used": int(calib_data["n_frames"]),
         },
     }
+    # Per-camera intrinsics RMS (for the intrinsics export / reuse summary).
+    for key in ("rms_left", "rms_right"):
+        if calib_data.get(key) is not None:
+            out["quality"][key] = float(calib_data[key])
+    # Set when the intrinsics were reused from another file (extrinsics-only run).
+    if calib_data.get("intrinsics_source"):
+        out["intrinsics_source"] = str(calib_data["intrinsics_source"])
 
     # Optional floor-board world frame (set via "Set coordinate system").
     # When present, the recon pipeline expresses pose3d in this frame; when
@@ -1307,4 +1394,6 @@ def load_calibration(path: str) -> dict[str, Any]:
         "lens_model": data.get("lens_model", "standard"),
         # Optional floor-board world frame (None if not set).
         "world_frame": data.get("world_frame"),
+        # Path of the intrinsics file reused for an extrinsics-only run (None if not).
+        "intrinsics_source": data.get("intrinsics_source"),
     }

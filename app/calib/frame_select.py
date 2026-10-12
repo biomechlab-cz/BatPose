@@ -9,6 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
 
+from app.capture.preprocess import apply_masks
+
 from .board import BoardDetector, DetectionResult
 
 
@@ -116,6 +118,8 @@ def extract_calibration_frames(
     all_det_l_out: list | None = None,
     all_det_r_out: list | None = None,
     temporal_window: int = 4,
+    masks_left: tuple | list = (),
+    masks_right: tuple | list = (),
 ) -> list[FrameSelection]:
     """
     Extract up to *max_frames* paired calibration frames from two synchronized videos.
@@ -148,6 +152,10 @@ def extract_calibration_frames(
         all_det_r_out: same for the right camera
         temporal_window: search ±this many sampled-frame intervals for temporal relaxation;
                          set to 0 to disable.  Default 4 ≈ ±(4 × sample_every) actual frames.
+        masks_left: (x, y, w, h) full-frame rectangles blacked out before board detection
+                    on the left camera.  Frame size is unchanged, so image_size and the
+                    intrinsics stay valid for unmasked footage.
+        masks_right: same for the right camera.
 
     Returns:
         List of FrameSelection objects (sorted by score descending, capped at max_frames)
@@ -219,6 +227,8 @@ def extract_calibration_frames(
                 )
                 progress_cb(pct, msg)
 
+            frame_l = apply_masks(frame_l, masks_left)
+            frame_r = apply_masks(frame_r, masks_right)
             gray_l = cv2.cvtColor(frame_l, cv2.COLOR_BGR2GRAY)
             gray_r = cv2.cvtColor(frame_r, cv2.COLOR_BGR2GRAY)
 

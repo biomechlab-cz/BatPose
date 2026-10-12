@@ -107,7 +107,16 @@ class TestCaptureWriter:
             rows = list(csv.reader(f))
         # header + one row per written frame
         assert len(rows) == 30 + 1
-        assert rows[0] == ["frame", "hw_left_ns", "hw_right_ns", "abs_delta_us"]
+        # original columns stay first (older readers), sync columns follow
+        assert rows[0][:4] == ["frame", "hw_left_ns", "hw_right_ns", "abs_delta_us"]
+        assert rows[0][4:] == [
+            "frame_id_left",
+            "frame_id_right",
+            "t_left_ns",
+            "t_right_ns",
+            "valid_left",
+            "valid_right",
+        ]
         # frame indices are sequential 0..29
         assert [int(r[0]) for r in rows[1:]] == list(range(30))
 
@@ -184,3 +193,43 @@ class TestWriterOpenFailure:
         assert errors and "disk full" in str(errors[0])
         assert q.empty()  # fully drained — stop can't block
         assert bad.released
+
+
+class TestGapsStayAligned:
+    """Lost exposures and writer back-pressure become explicit gaps, never a
+    shorter clip: both videos and the CSV keep one entry per frame period."""
+
+    def _rows(self, out_l, out_r):
+        with open(CaptureWorker._timestamps_path(out_l, out_r), newline="") as f:
+            return list(csv.DictReader(f))
+
+    def test_simulator_drops_become_invalid_rows(self, tmp_path):
+        from app.capture.simulator import SimulatorCapture
+
+        src = SimulatorCapture(
+            fps=50.0, frame_size=(64, 48), max_frames=20, drop_left_every=7, realtime=False
+        )
+        out_l, out_r = str(tmp_path / "s_left.avi"), str(tmp_path / "s_right.avi")
+        worker = CaptureWorker(src)
+        worker.begin_recording(out_l, out_r)
+        worker._run()
+
+        rows = self._rows(out_l, out_r)
+        assert len(rows) == 20 == _frame_count(out_l) == _frame_count(out_r)
+        invalid_left = [int(r["frame"]) for r in rows if r["valid_left"] == "0"]
+        assert invalid_left == [7, 14]
+        assert all(r["valid_right"] == "1" for r in rows)
+        assert [r["frame_id_right"] for r in rows] == [str(i) for i in range(20)]
+
+        import json
+
+        summary = json.loads(Path(CaptureWorker._sync_summary_path(out_l, out_r)).read_text())
+        assert summary["frames"] == 20 and summary["invalid_left"] == 2
+        assert summary["clock_alignment"] == "simulated"
+
+    def test_queue_full_writes_gap_frames(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(CaptureWorker, "_WRITE_QUEUE_FRAMES", 0)  # always "full"
+        out_l, out_r = _run_recording(tmp_path, n=12)
+        rows = self._rows(out_l, out_r)
+        assert len(rows) == 12 == _frame_count(out_l) == _frame_count(out_r)
+        assert all(r["valid_left"] == "0" and r["valid_right"] == "0" for r in rows)

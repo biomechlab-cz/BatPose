@@ -45,3 +45,21 @@ def _suppress_modal_dialogs():
         patch("app.gui.main_window.WelcomeDialog", return_value=mock_dlg),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _isolated_board_settings(tmp_path, monkeypatch):
+    """Keep board-library prefs and files out of the user's real settings / home.
+
+    Each test gets its own INI-backed QSettings for app.gui.board_widget and an
+    empty board library folder under tmp_path.
+    """
+    from PySide6.QtCore import QSettings
+
+    import app.gui.board_widget as board_widget
+    from app.calib import board_library
+
+    ini = str(tmp_path / "board_settings.ini")
+    monkeypatch.setattr(board_widget, "app_settings", lambda: QSettings(ini, QSettings.IniFormat))
+    monkeypatch.setattr(board_library, "default_library_dir", lambda: tmp_path / "boards")
+    yield

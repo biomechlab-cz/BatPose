@@ -21,15 +21,36 @@ class CaptureFrame:
     # The delta between the two values measures hardware sync quality.
     hw_timestamp_left_ns: int | None = None
     hw_timestamp_right_ns: int | None = None
-    # Cumulative dropped frames detected via hardware-timestamp gaps since start().
-    # A drop is counted when the gap between consecutive hw timestamps exceeds
-    # 1.5× the nominal frame period (i.e. at least one frame was skipped in the
-    # camera's NewestOnly buffer).
+    # Cumulative frames lost since start() (either camera).  Sources that pair on
+    # a common clock count exact missing slots; older logic estimated drops from
+    # hardware-timestamp gaps larger than 1.5× the frame period.
     dropped_frames: int = 0
+    # ── Sync bookkeeping (set by sources that pair on a common clock) ──────────
+    # Camera frame counters (chunk FrameID) — gaps reveal exactly which exposure
+    # a camera lost.  None when the source has no counter.
+    frame_id_left: int | None = None
+    frame_id_right: int | None = None
+    # Exposure times on the shared host-aligned clock (ns).  Unlike the raw
+    # hw_timestamp_* values (each camera's own clock, arbitrary origin), these are
+    # directly comparable between the cameras.
+    t_left_ns: int | None = None
+    t_right_ns: int | None = None
+    # False when that camera has no frame for this slot: the image is then a black
+    # placeholder kept only so both videos stay index-aligned.
+    valid_left: bool = True
+    valid_right: bool = True
+    # How t_*_ns were put on one clock: "latch", "first_pair", "simulated" or "none".
+    clock_alignment: str = "none"
 
     @property
     def hw_delta_us(self) -> float | None:
-        """Absolute difference between hardware timestamps in microseconds, or None."""
+        """|left − right| exposure-time difference in µs, or None.
+
+        Uses the host-aligned times when available (meaningful across cameras);
+        otherwise the raw camera clocks (only their *jitter* is meaningful then).
+        """
+        if self.t_left_ns is not None and self.t_right_ns is not None:
+            return abs(self.t_left_ns - self.t_right_ns) / 1_000.0
         if self.hw_timestamp_left_ns is None or self.hw_timestamp_right_ns is None:
             return None
         return abs(self.hw_timestamp_left_ns - self.hw_timestamp_right_ns) / 1_000.0

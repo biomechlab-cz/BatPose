@@ -648,3 +648,197 @@ def compute_world_frame_monocular(
         square_size,
         extra={"n_corners": int(img_pts.shape[0]), "fit_rms_px": rms, "method": method},
     )
+
+
+#: A floor board fit worse than this (metres RMS) means mismatched corners or a bad
+#: calibration — fall back to the monocular strategy rather than trust it.
+_MAX_STEREO_FIT_RMS_M = 0.02
+
+
+def _detect_board_pair(detector, frame_l: np.ndarray, frame_r: np.ndarray):
+    """Detect *detector*'s board in both BGR frames → (det_left, det_right)."""
+    gray_l = frame_l if frame_l.ndim == 2 else cv2.cvtColor(frame_l, cv2.COLOR_BGR2GRAY)
+    gray_r = frame_r if frame_r.ndim == 2 else cv2.cvtColor(frame_r, cv2.COLOR_BGR2GRAY)
+    return detector.detect(gray_l), detector.detect(gray_r)
+
+
+def estimate_world_frame(
+    detector,
+    pairs: list[tuple[np.ndarray, np.ndarray]],
+    calib: dict,
+    sx: int,
+    sy: int,
+    ss: float,
+    fisheye: bool,
+) -> dict:
+    """Estimate the floor-board world frame from stereo frame *pairs* (no Qt).
+
+    Shared by the live Capture tab and the offline Calibration tab.  Tries ChArUco
+    stereo on the first pair, then majority-voted monocular chessboard poses.
+
+    Returns {"wf": dict|None, "detail": str, "nodetect": bool, "error": str|None}.
+    """
+    from app.calib.coordinate_system import (
+        compute_world_frame,
+        compute_world_frame_monocular,
+        detect_chessboard_corners,
+        vote_world_frames,
+    )
+
+    def _ok(d) -> bool:
+        return d is not None and not getattr(d, "partial", False) and len(d.img_pts) >= 6
+
+    # Strategy 1 — ChArUco stereo on the first pair (IDs anchor orientation,
+    # stereo Kabsch has no planar ambiguity → one frame suffices).  Only ChArUco
+    # corner IDs mean the same physical corner in both views: a plain chessboard
+    # is numbered from whichever end each camera happens to start (180° ambiguity
+    # on symmetric boards), which would pair the wrong corners — use strategy 2.
+    from .board import CharucoDetector
+
+    if isinstance(detector, CharucoDetector):
+        try:
+            det_l, det_r = _detect_board_pair(detector, pairs[0][0], pairs[0][1])
+            if _ok(det_l) and _ok(det_r):
+                wf = compute_world_frame(det_l, det_r, calib)
+                if wf["fit_rms_m"] > _MAX_STEREO_FIT_RMS_M:
+                    raise ValueError(f"stereo board fit RMS {wf['fit_rms_m']:.3f} m")
+                detail = (
+                    f"ChArUco stereo — fit RMS {wf['fit_rms_m'] * 1000:.1f} mm "
+                    f"over {wf['n_corners']} corners"
+                )
+                return {"wf": wf, "detail": detail, "nodetect": False, "error": None}
+        except Exception:
+            pass  # fall through to chessboard
+
+    if not (sx >= 2 and sy >= 2 and ss > 0):
+        return {"wf": None, "detail": "", "nodetect": True, "error": None}
+
+    # Strategy 2 — chessboard.  Decide which camera sees the board from the
+    # first few pairs (left preferred — it IS the reference frame), then run
+    # monocular solvePnP on every frame and majority-vote the pose.
+    side = None
+    for fl, fr in pairs[:3]:
+        if detect_chessboard_corners(cv2.cvtColor(fl, cv2.COLOR_BGR2GRAY), sx, sy) is not None:
+            side = "left"
+            break
+        if detect_chessboard_corners(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), sx, sy) is not None:
+            side = "right"
+            break
+    if side is None:
+        return {"wf": None, "detail": "", "nodetect": True, "error": None}
+
+    cands = []
+    for fl, fr in pairs:
+        gray = cv2.cvtColor(fl if side == "left" else fr, cv2.COLOR_BGR2GRAY)
+        ip = detect_chessboard_corners(gray, sx, sy)
+        if ip is None:
+            continue
+        try:
+            if side == "left":
+                cands.append(
+                    compute_world_frame_monocular(ip, calib["K1"], calib["D1"], sx, sy, ss, fisheye)
+                )
+            else:
+                cands.append(
+                    compute_world_frame_monocular(
+                        ip,
+                        calib["K2"],
+                        calib["D2"],
+                        sx,
+                        sy,
+                        ss,
+                        fisheye,
+                        cam_to_ref=(calib["R"], calib["T"]),
+                    )
+                )
+        except ValueError:
+            continue  # bad frame (e.g. partial detection) — skip
+    if not cands:
+        return {"wf": None, "detail": "", "nodetect": True, "error": None}
+
+    try:
+        wf = vote_world_frames(cands)
+    except ValueError as exc:
+        return {"wf": None, "detail": "", "nodetect": False, "error": str(exc)}
+    detail = (
+        f"chessboard ({side} camera) — {wf['n_agree']}/{wf['n_votes']} frames agree, "
+        f"reproj RMS {wf['fit_rms_px']:.1f} px"
+        if "fit_rms_px" in wf
+        else f"chessboard ({side} camera) — {wf['n_agree']}/{wf['n_votes']} frames agree"
+    )
+    # Sanity readout: the floor normal should sit within the camera's tilt of
+    # camera-up (≈10–35° on a tripod-level rig).  ~90–120° = the flipped
+    # planar-PnP branch — should be impossible now (up-prior branch pick),
+    # but surface it loudly if it ever appears (e.g. exotic camera mounting).
+    up_deg = float(
+        np.degrees(np.arccos(np.clip(np.dot(wf["z_axis"], [0.0, -1.0, 0.0]), -1.0, 1.0)))
+    )
+    detail += f", floor-normal vs camera-up {up_deg:.0f}°"
+    if up_deg > 60.0:
+        detail += (
+            " — <b>WARNING: orientation looks wrong</b> (skeleton may lie flat); "
+            "verify the triad on the previews and re-set with the board less oblique"
+        )
+    return {"wf": wf, "detail": detail, "nodetect": False, "error": None}
+
+
+def project_world_axes(world_frame: dict, calib: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Project the world-frame triad into both views → (px_left[4,2], px_right[4,2]).
+
+    The endpoints are fixed in camera-1 coords, so the result is constant for
+    a given (world_frame, calib) — compute once and reuse every frame.
+    """
+    from app.recon3d.triangulate import project_points
+
+    fisheye = calib.get("lens_model", "standard") == "fisheye"
+    pts3d = axis_endpoints_cam1(world_frame)  # [4,3] in camera-1 coords
+    # Left camera: points already in camera-1 frame (R=I, t=0).
+    px_l = project_points(pts3d, calib["K1"], calib["D1"], np.eye(3), np.zeros(3), fisheye)
+    # Right camera: transform camera-1 → camera-2 via the stereo extrinsics.
+    px_r = project_points(
+        pts3d, calib["K2"], calib["D2"], calib["R"], calib["T"].reshape(3), fisheye
+    )
+    return px_l, px_r
+
+
+def draw_axes(bgr: np.ndarray, px: np.ndarray) -> np.ndarray:
+    """Draw the [origin, +X, +Y, +Z] triad as thin, semi-transparent arrows.
+
+    Mutates *bgr* in place (every caller passes a private copy).  The alpha
+    blend is restricted to the triad's bounding box — blending the whole
+    1920×1200 frame every tick was a real cost, especially behind the
+    fullscreen up-scale.  Guards non-finite pixels (a point projected behind
+    the camera → inf/NaN) so it never raises inside the frame callback.
+    """
+    px = np.asarray(px, dtype=np.float64)
+    if not np.isfinite(px).all():
+        return bgr  # endpoint projects to infinity — skip the overlay this call
+    h, w = bgr.shape[:2]
+    m = 50  # margin for arrowheads, labels, line width
+    x0 = max(0, int(np.floor(px[:, 0].min())) - m)
+    y0 = max(0, int(np.floor(px[:, 1].min())) - m)
+    x1 = min(w, int(np.ceil(px[:, 0].max())) + m)
+    y1 = min(h, int(np.ceil(px[:, 1].max())) + m)
+    if x1 <= x0 or y1 <= y0:
+        return bgr  # triad entirely off-frame
+    roi = bgr[y0:y1, x0:x1]
+    # Draw on a copy of just the ROI, then alpha-blend it back: untouched
+    # pixels are identical so only the arrows/labels appear semi-transparent.
+    overlay = roi.copy()
+    o = (int(round(px[0, 0])) - x0, int(round(px[0, 1])) - y0)
+    # BGR: X=red, Y=green, Z=blue (matches the 3D viewer legend).
+    for i, (col, lab) in enumerate(
+        [((0, 0, 255), "X"), ((0, 255, 0), "Y"), ((255, 0, 0), "Z")], start=1
+    ):
+        p = (int(round(px[i, 0])) - x0, int(round(px[i, 1])) - y0)
+        cv2.arrowedLine(overlay, o, p, col, 2, cv2.LINE_AA, tipLength=0.2)
+        cv2.putText(overlay, lab, p, cv2.FONT_HERSHEY_SIMPLEX, 0.9, col, 2, cv2.LINE_AA)
+    cv2.circle(overlay, o, 4, (255, 255, 255), -1, cv2.LINE_AA)
+    alpha = 0.7  # a bit transparent
+    roi[:] = cv2.addWeighted(overlay, alpha, roi, 1.0 - alpha, 0.0)
+    return bgr
+
+
+# ------------------------------------------------------------------
+# Source factory
+# ------------------------------------------------------------------

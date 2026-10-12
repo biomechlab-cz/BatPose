@@ -382,3 +382,53 @@ class TestSpatialSubsampleEmptyGuard:
         out = _spatial_subsample([empty, *good, empty], (640, 480), n_max=3)
         assert len(out) == 3
         assert all(len(d.img_pts) > 0 for d in out)
+
+
+class TestCalibrationMasks:
+    """Preprocessing masks black out board-detection input without resizing it."""
+
+    class _RecordingDetector:
+        def __init__(self):
+            self.seen: list[np.ndarray] = []
+
+        def detect(self, gray):
+            self.seen.append(gray.copy())
+            return None
+
+        @property
+        def board_cfg(self):
+            return {"type": "charuco"}
+
+    def test_masks_reach_detector_per_camera(self, tmp_path):
+        from app.calib.frame_select import extract_calibration_frames
+
+        left = TestPartialDetectionsExcluded._write_video(tmp_path / "l.avi")
+        right = TestPartialDetectionsExcluded._write_video(tmp_path / "r.avi")
+        det = self._RecordingDetector()
+        extract_calibration_frames(
+            left, right, det, sample_every=1, masks_left=[(8, 4, 16, 12)], masks_right=()
+        )
+        assert len(det.seen) >= 2
+        # Left/right detections are submitted concurrently, so check by content.
+        masked = [g for g in det.seen if np.all(g[4:16, 8:24] == 0)]
+        unmasked = [g for g in det.seen if np.all(g[4:16, 8:24] > 0)]
+        assert masked and unmasked
+        assert all(g.shape == (48, 64) for g in det.seen)  # full frame size kept
+
+    def test_masked_chessboard_not_detected(self):
+        cv2 = pytest.importorskip("cv2")
+        from app.calib.board import ChessboardDetector
+        from app.capture.preprocess import apply_masks
+
+        sq, cols, rows = 30, 7, 5  # inner corners → (cols+1)×(rows+1) squares
+        img = np.full(((rows + 3) * sq, (cols + 3) * sq), 255, np.uint8)
+        for r in range(rows + 1):
+            for c in range(cols + 1):
+                if (r + c) % 2 == 0:
+                    y, x = (r + 1) * sq, (c + 1) * sq
+                    img[y : y + sq, x : x + sq] = 0
+        img = cv2.GaussianBlur(img, (3, 3), 0)
+        det = ChessboardDetector(cols=cols, rows=rows, square_size=0.03)
+        assert det.detect(img) is not None
+        h, w = img.shape
+        assert det.detect(apply_masks(img, [(w // 3, 0, w // 3, h)])) is None

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 from .analysis_tab import AnalysisTab
 from .calib_tab import CalibTab
 from .capture_tab import CaptureTab
+from .preprocess_tab import PreprocessTab
 from .recon_tab import ReconTab
 from .welcome_dialog import WelcomeDialog
 
@@ -78,6 +79,7 @@ class MainWindow(QMainWindow):
         self._recon_tab = ReconTab()
         self._analysis_tab = AnalysisTab()
         self._capture_tab = CaptureTab()
+        self._preprocess_tab = PreprocessTab()
 
         # Live Capture first — it's the primary workflow (calibrate live, then
         # track live).  Reconstruction comes next as it's used more often than
@@ -88,8 +90,18 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self._capture_tab, "Live Capture")
         self._tabs.addTab(self._recon_tab, "Reconstruction / 3D View")
         self._tabs.addTab(self._analysis_tab, "Analysis")
+        # Preprocessing (masks / MediaPipe ROI) sits next to offline Calibration,
+        # which it feeds along with 2D pose extraction.
+        self._tabs.addTab(self._preprocess_tab, "Preprocessing")
         self._tabs.addTab(self._calib_tab, "Calibration")
         self.setCentralWidget(self._tabs)
+
+        # Preprocessing settings → every consumer (calibration masks, pose2d, live pose)
+        for tab in (self._calib_tab, self._recon_tab, self._capture_tab):
+            self._preprocess_tab.settings_changed.connect(tab.set_preprocess)
+        self._preprocess_tab.set_video_providers(
+            recon=self._recon_tab.video_paths, calib=self._calib_tab.video_paths
+        )
 
         # Wire signals between tabs
         self._calib_tab.calibration_saved.connect(self._recon_tab.set_calibration)
@@ -144,6 +156,7 @@ class MainWindow(QMainWindow):
         self._calib_tab.set_project_dir(path)
         self._recon_tab.set_project_dir(path)
         self._capture_tab.set_project_dir(path)
+        self._preprocess_tab.set_project_dir(path)
 
     def _load_cached(self, project_dir: str) -> None:
         """Auto-load cached results if present.

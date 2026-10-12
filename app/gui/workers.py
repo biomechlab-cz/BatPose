@@ -15,6 +15,7 @@ import traceback
 from typing import Any
 
 import cv2 as _cv2
+import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 
@@ -63,6 +64,15 @@ LENS_MODELS = [
 ]
 
 
+def _load_fixed_intrinsics(path: str | None) -> dict | None:
+    """Load reusable intrinsics for an extrinsics-only calibration (None = calibrate)."""
+    if not path:
+        return None
+    from app.calib.intrinsics import load_intrinsics
+
+    return load_intrinsics(path)
+
+
 class CalibWorker(_BaseWorker):
     """Run the full stereo calibration pipeline in a background thread."""
 
@@ -78,6 +88,9 @@ class CalibWorker(_BaseWorker):
         max_frames: int = 60,
         sample_every: int = 5,
         lens_model: int = 0,  # index into LENS_MODELS (0=standard, 1=wide, 2=fisheye)
+        masks_left: tuple | list = (),
+        masks_right: tuple | list = (),
+        intrinsics_path: str | None = None,  # reuse saved intrinsics → extrinsics only
         parent=None,
     ):
         super().__init__(parent)
@@ -88,9 +101,14 @@ class CalibWorker(_BaseWorker):
         self._max_frames = max_frames
         self._sample_every = sample_every
         self._lens_model = lens_model
+        self._masks_left = tuple(masks_left)
+        self._masks_right = tuple(masks_right)
+        self._intrinsics_path = intrinsics_path
 
     def _run(self) -> Any:
         from app.calib.stereo import run_calibration_pipeline
+
+        fixed_intrinsics = _load_fixed_intrinsics(self._intrinsics_path)
 
         def _scan_cb(frame_l, frame_r, det_l_ok, det_r_ok) -> None:
             ann_l = frame_l.copy()
@@ -131,6 +149,9 @@ class CalibWorker(_BaseWorker):
             scan_cb=_scan_cb,
             intrinsics_flags=intrinsics_flags,
             lens_model="fisheye" if _use_fisheye else "standard",
+            masks_left=self._masks_left,
+            masks_right=self._masks_right,
+            fixed_intrinsics=fixed_intrinsics,
         )
         return result
 
@@ -157,6 +178,8 @@ class Pose2DWorker(_BaseWorker):
         out_right: str,
         backend_name: str = "mediapipe",
         num_poses: int = 2,
+        preprocess_left=None,
+        preprocess_right=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -166,6 +189,8 @@ class Pose2DWorker(_BaseWorker):
         self._out_right = out_right
         self._backend_name = backend_name
         self._num_poses = num_poses
+        # CameraPreprocess (masks + square ROI) per camera; None = raw frames.
+        self._preprocess = {"left": preprocess_left, "right": preprocess_right}
 
     def _make_backend(self):
         if self._backend_name == "mediapipe":
@@ -187,7 +212,13 @@ class Pose2DWorker(_BaseWorker):
         import threading
         from concurrent.futures import ThreadPoolExecutor
 
+        from app.capture.sync_log import invalid_frames, load_sync_log, mask_invalid
         from app.pose2d.pipeline import process_video, save_pose2d
+        from app.pose2d.roi import preprocess_meta, wrap_backend
+
+        # Gap-aware recordings mark placeholder frames (camera had no image);
+        # their detections must not reach triangulation.
+        sync_rows = load_sync_log(self._video_left, self._video_right)
 
         results: dict = {}
 
@@ -198,7 +229,8 @@ class Pose2DWorker(_BaseWorker):
 
         def _process_one(label: str, vid: str, out: str) -> None:
             """Process one camera video in its own thread with its own backend."""
-            backend = self._make_backend()
+            preprocess = self._preprocess[label]
+            backend = wrap_backend(self._make_backend(), preprocess)
             try:
                 _last_milestone: list[int] = [-1]  # per-camera milestone tracker
 
@@ -224,6 +256,12 @@ class Pose2DWorker(_BaseWorker):
                     cancel_check=self._check_cancelled,
                 )
                 if not self._cancelled:
+                    if preprocess is not None and not preprocess.is_noop:
+                        meta["preprocess"] = preprocess_meta(preprocess)
+                    invalid = invalid_frames(sync_rows, label)
+                    if invalid.size:
+                        mask_invalid(conf, invalid)
+                        meta["invalid_frames"] = invalid.tolist()
                     save_pose2d(kps, conf, meta, out)
                     results[label] = out
                     with _lock:
@@ -246,6 +284,36 @@ class Pose2DWorker(_BaseWorker):
         if self._cancelled:
             return None
         return results
+
+
+#: Sidecar columns.  The first four are the original format (kept first so older
+#: readers keep working); the rest carry the sync bookkeeping of each slot.
+TIMESTAMP_COLUMNS = (
+    "frame",
+    "hw_left_ns",
+    "hw_right_ns",
+    "abs_delta_us",
+    "frame_id_left",
+    "frame_id_right",
+    "t_left_ns",
+    "t_right_ns",
+    "valid_left",
+    "valid_right",
+)
+
+#: Queue token telling a writer thread to encode a black frame for a slot whose
+#: image could not be queued (write queue full) — keeps the video index-aligned.
+_GAP = object()
+
+
+def _csv_value(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, float):
+        return f"{v:.3f}"
+    return str(v)
 
 
 class CaptureWorker(_BaseWorker):
@@ -277,6 +345,14 @@ class CaptureWorker(_BaseWorker):
     The per-frame timestamp sidecar is written by the capture (producer) thread
     itself — it is tiny (one CSV line) and keeps the recorded timestamps exactly
     in step with the frames actually enqueued for writing.
+
+    Every slot the source delivers becomes exactly one video frame and one CSV row
+    in both files — including slots where a camera lost the exposure (the source
+    hands a black placeholder, ``valid_*=0``) and slots whose images could not be
+    queued because the writers fell behind (a black frame is encoded instead and
+    the row is marked ``valid_left=valid_right=0``).  Video frame *n* is therefore
+    always frame period *n*, and gaps are explicit instead of silently shortening
+    the clip.  A ``<prefix>_sync.json`` summary is written next to the CSV.
 
     On stop, the achieved fps is computed from the hardware timestamps and a
     loud warning is emitted if it falls short of nominal or any frame was
@@ -315,6 +391,14 @@ class CaptureWorker(_BaseWorker):
         base = os.path.commonprefix([out_left, out_right]).rstrip("_")
         return f"{base}_timestamps.csv"
 
+    @staticmethod
+    def _sync_summary_path(out_left: str, out_right: str) -> str:
+        """Derive the sync summary path (e.g. '…/session_sync.json')."""
+        import os
+
+        base = os.path.commonprefix([out_left, out_right]).rstrip("_")
+        return f"{base}_sync.json"
+
     # ------------------------------------------------------------------
     # Per-camera writer thread
     # ------------------------------------------------------------------
@@ -344,6 +428,7 @@ class CaptureWorker(_BaseWorker):
         q: queue.Queue[Any],
         writer,
         errors: list,
+        blank=None,
     ) -> None:
         """Drain *q* and write frames for ONE camera via an already-open writer.
 
@@ -358,7 +443,7 @@ class CaptureWorker(_BaseWorker):
                 frame = q.get()
                 if frame is None:  # sentinel — flush and exit
                     break
-                writer.write(frame)
+                writer.write(blank if frame is _GAP else frame)
         except Exception as exc:
             errors.append(exc)
             while True:  # keep draining so stop can't deadlock
@@ -391,6 +476,7 @@ class CaptureWorker(_BaseWorker):
         errors_l: list = []
         errors_r: list = []
         ts_fh: Any = None  # timestamp sidecar, owned by THIS (producer) thread
+        rec_stats: dict = {}  # per-recording sync counters for <prefix>_sync.json
         first_hw_ns: int | None = None
         last_hw_ns: int | None = None
 
@@ -407,19 +493,23 @@ class CaptureWorker(_BaseWorker):
             except Exception:
                 writer_l.release()
                 raise
-            q_l = queue.Queue(maxsize=self._WRITE_QUEUE_FRAMES)
-            q_r = queue.Queue(maxsize=self._WRITE_QUEUE_FRAMES)
+            # Unbounded queues: the image soft-limit is enforced by the producer
+            # (qsize check below); tiny _GAP tokens and the stop sentinel must
+            # always fit, so neither can block or be lost.
+            q_l = queue.Queue()
+            q_r = queue.Queue()
             errors_l.clear()
             errors_r.clear()
+            blank = np.zeros((h, w, 3), dtype=np.uint8)
             thread_l = threading.Thread(
                 target=self._camera_writer,
-                args=(q_l, writer_l, errors_l),
+                args=(q_l, writer_l, errors_l, blank),
                 name="capture-writer-left",
                 daemon=True,
             )
             thread_r = threading.Thread(
                 target=self._camera_writer,
-                args=(q_r, writer_r, errors_r),
+                args=(q_r, writer_r, errors_r, blank),
                 name="capture-writer-right",
                 daemon=True,
             )
@@ -431,7 +521,8 @@ class CaptureWorker(_BaseWorker):
                 encoding="utf-8",
                 newline="",
             )
-            ts_fh.write("frame,hw_left_ns,hw_right_ns,abs_delta_us\n")
+            ts_fh.write(",".join(TIMESTAMP_COLUMNS) + "\n")
+            rec_stats.update(invalid_left=0, invalid_right=0, queue_full=0, clock="none")
 
         def _stop_writers() -> None:
             nonlocal q_l, q_r, thread_l, thread_r, ts_fh
@@ -445,7 +536,32 @@ class CaptureWorker(_BaseWorker):
                         self._progress(0, "WARNING: writer thread did not finish in 30 s")
             if ts_fh is not None:
                 ts_fh.close()
+                _write_sync_summary()
             q_l = q_r = thread_l = thread_r = ts_fh = None
+
+        def _write_sync_summary() -> None:
+            import json
+
+            info = getattr(self._source, "sync_info", None)
+            summary = {
+                "fps": float(self._source.fps),
+                "frames": rec_idx,
+                "invalid_left": rec_stats.get("invalid_left", 0),
+                "invalid_right": rec_stats.get("invalid_right", 0),
+                "queue_full_slots": rec_stats.get("queue_full", 0),
+                "clock_alignment": rec_stats.get("clock", "none"),
+                "source": type(self._source).__name__,
+                **(info() if callable(info) else {}),
+            }
+            try:
+                with open(
+                    self._sync_summary_path(self._out_left, self._out_right),
+                    "w",
+                    encoding="utf-8",
+                ) as fh:
+                    json.dump(summary, fh, indent=2)
+            except OSError as exc:
+                self._progress(0, f"Could not write sync summary: {exc}")
 
         def _report_recording_quality() -> None:
             """Warn loudly if frames were dropped or the achieved fps fell short.
@@ -507,31 +623,47 @@ class CaptureWorker(_BaseWorker):
                     # outlives the camera DMA buffer) and writes the tiny CSV row.
                     # Both queues are gated together so left/right frame indices
                     # stay aligned with the timestamp sidecar.
+                    valid_l = bool(getattr(frame, "valid_left", True))
+                    valid_r = bool(getattr(frame, "valid_right", True))
                     if (
                         q_l.qsize() < self._WRITE_QUEUE_FRAMES
                         and q_r.qsize() < self._WRITE_QUEUE_FRAMES
                     ):
                         q_l.put_nowait(frame.frame_left.copy())
                         q_r.put_nowait(frame.frame_right.copy())
-                        tl = frame.hw_timestamp_left_ns
-                        tr = frame.hw_timestamp_right_ns
-                        delta = frame.hw_delta_us
-                        ts_fh.write(
-                            f"{rec_idx},"
-                            f"{'' if tl is None else tl},"
-                            f"{'' if tr is None else tr},"
-                            f"{'' if delta is None else f'{delta:.3f}'}\n"
-                        )
-                        if tl is not None:
-                            if first_hw_ns is None:
-                                first_hw_ns = tl
-                            last_hw_ns = tl
-                        rec_idx += 1
                     else:
-                        # Both writers fell behind — skip rather than stall the
-                        # camera read (which would drop at the hardware buffer).
+                        # Writers fell behind: never stall the camera read (that
+                        # would drop at the hardware buffer) and never skip the
+                        # slot (that would shorten the clip) — encode black frames
+                        # and flag the row instead.
+                        q_l.put_nowait(_GAP)
+                        q_r.put_nowait(_GAP)
+                        valid_l = valid_r = False
                         dropped_frames += 1
-                        self._progress(0, f"Frame {frame.frame_index} skipped (write queue full)")
+                        rec_stats["queue_full"] = rec_stats.get("queue_full", 0) + 1
+                        self._progress(0, f"Frame {frame.frame_index}: write queue full (gap)")
+                    rec_stats["invalid_left"] = rec_stats.get("invalid_left", 0) + (not valid_l)
+                    rec_stats["invalid_right"] = rec_stats.get("invalid_right", 0) + (not valid_r)
+                    rec_stats["clock"] = getattr(frame, "clock_alignment", "none")
+                    tl = frame.hw_timestamp_left_ns
+                    row = (
+                        rec_idx,
+                        tl,
+                        frame.hw_timestamp_right_ns,
+                        frame.hw_delta_us,
+                        getattr(frame, "frame_id_left", None),
+                        getattr(frame, "frame_id_right", None),
+                        getattr(frame, "t_left_ns", None),
+                        getattr(frame, "t_right_ns", None),
+                        valid_l,
+                        valid_r,
+                    )
+                    ts_fh.write(",".join(_csv_value(v) for v in row) + "\n")
+                    if tl is not None:
+                        if first_hw_ns is None:
+                            first_hw_ns = tl
+                        last_hw_ns = tl
+                    rec_idx += 1
 
                 frame_idx += 1
                 self._progress(0, f"Frame {frame.frame_index}  {frame.timestamp:.1f} s")
@@ -576,6 +708,7 @@ class LiveCalibWorker(_BaseWorker):
         lens_model: int = 0,  # 0=standard, 1=wide-angle, 2=fisheye
         all_det_l: list | None = None,  # DetectionResult list — left intrinsics pool
         all_det_r: list | None = None,  # DetectionResult list — right intrinsics pool
+        intrinsics_path: str | None = None,  # reuse saved intrinsics → extrinsics only
         parent=None,
     ):
         super().__init__(parent)
@@ -586,11 +719,18 @@ class LiveCalibWorker(_BaseWorker):
         self._lens_model = lens_model
         self._all_det_l = all_det_l
         self._all_det_r = all_det_r
+        self._intrinsics_path = intrinsics_path
 
     def _run(self) -> Any:
         from app.calib.stereo import calibrate_stereo, calibrate_stereo_fisheye, save_calibration
 
-        _label, intrinsics_flags, use_fisheye = self._LENS_MODELS[self._lens_model]
+        label, intrinsics_flags, use_fisheye = self._LENS_MODELS[self._lens_model]
+
+        fixed_intrinsics = _load_fixed_intrinsics(self._intrinsics_path)
+        if fixed_intrinsics is not None:
+            from app.calib.intrinsics import check_compatible
+
+            check_compatible(fixed_intrinsics, self._img_size, label)
 
         if use_fisheye:
             calib = calibrate_stereo_fisheye(
@@ -600,6 +740,7 @@ class LiveCalibWorker(_BaseWorker):
                 cancel_check=self._check_cancelled,
                 all_det_l=self._all_det_l,
                 all_det_r=self._all_det_r,
+                fixed_intrinsics=fixed_intrinsics,
             )
         else:
             calib = calibrate_stereo(
@@ -610,12 +751,123 @@ class LiveCalibWorker(_BaseWorker):
                 cancel_check=self._check_cancelled,
                 all_det_l=self._all_det_l,
                 all_det_r=self._all_det_r,
+                fixed_intrinsics=fixed_intrinsics,
             )
         if self._cancelled:
             return None
+        if fixed_intrinsics is not None:
+            calib["intrinsics_source"] = fixed_intrinsics["source"]
 
         save_calibration(calib, self._board_cfg, self._output_path)
         return self._output_path
+
+
+class OriginWorker(_BaseWorker):
+    """Set the floor world frame from recorded video (offline 'Set coordinate system').
+
+    Reads *n_frames* frame pairs (every *stride*-th frame) starting at *start_s*,
+    runs the same estimator as the live Capture tab
+    (``app.calib.coordinate_system.estimate_world_frame``) and patches the world
+    frame into *calib_path*.  *board_cfg* is the floor board; ``None`` uses the
+    calibration's own board.
+
+    finished emits ``{"wf", "detail", "nodetect", "error", "preview"}`` where
+    *preview* is an annotated (left, right) BGR pair (``None`` without a result).
+    """
+
+    def __init__(
+        self,
+        video_left: str,
+        video_right: str,
+        calib_path: str,
+        board_cfg: dict | None = None,
+        start_s: float = 0.0,
+        n_frames: int = 15,
+        stride: int = 2,
+        masks_left: tuple | list = (),
+        masks_right: tuple | list = (),
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._video_left = video_left
+        self._video_right = video_right
+        self._calib_path = calib_path
+        self._board_cfg = board_cfg
+        self._start_s = max(0.0, float(start_s))
+        self._n_frames = max(1, int(n_frames))
+        self._stride = max(1, int(stride))
+        self._masks_left = tuple(masks_left)
+        self._masks_right = tuple(masks_right)
+
+    def _read_pairs(self) -> list:
+        from app.capture.preprocess import apply_masks
+
+        caps = [_cv2.VideoCapture(self._video_left), _cv2.VideoCapture(self._video_right)]
+        try:
+            for cap, path in zip(caps, (self._video_left, self._video_right)):
+                if not cap.isOpened():
+                    raise FileNotFoundError(f"Cannot open video: {path!r}")
+                fps = cap.get(_cv2.CAP_PROP_FPS) or 30.0
+                cap.set(_cv2.CAP_PROP_POS_FRAMES, int(round(self._start_s * fps)))
+            pairs = []
+            idx = 0
+            while len(pairs) < self._n_frames and not self._cancelled:
+                ok_l, fl = caps[0].read()
+                ok_r, fr = caps[1].read()
+                if not (ok_l and ok_r):
+                    break
+                if idx % self._stride == 0:
+                    pairs.append(
+                        (apply_masks(fl, self._masks_left), apply_masks(fr, self._masks_right))
+                    )
+                idx += 1
+        finally:
+            for cap in caps:
+                cap.release()
+        if not pairs:
+            raise RuntimeError(
+                f"No frames could be read from {self._start_s:.1f} s onwards — "
+                "check the start time is within both videos."
+            )
+        return pairs
+
+    def _run(self) -> Any:
+        from app.calib.board import make_detector
+        from app.calib.coordinate_system import (
+            board_squares,
+            draw_axes,
+            estimate_world_frame,
+            project_world_axes,
+        )
+        from app.calib.stereo import load_calibration, update_world_frame
+
+        calib = load_calibration(self._calib_path)
+        board = self._board_cfg or calib.get("board_cfg") or {}
+        if not board:
+            raise ValueError("No board configured for the origin.")
+        detector = make_detector(board)
+        sx, sy, ss = board_squares(board)
+
+        self._progress(10, f"Reading {self._n_frames} frame pairs from {self._start_s:.1f} s…")
+        pairs = self._read_pairs()
+        if self._cancelled:
+            return None
+
+        self._progress(40, "Estimating the floor board pose…")
+        res = estimate_world_frame(
+            detector, pairs, calib, sx, sy, ss, calib.get("lens_model") == "fisheye"
+        )
+        res["preview"] = None
+        wf = res.get("wf")
+        if wf is not None and not self._cancelled:
+            wf = {**wf, "board_cfg": board}
+            update_world_frame(self._calib_path, wf)
+            res["wf"] = wf
+            px_l, px_r = project_world_axes(wf, calib)
+            fl, fr = pairs[0]
+            res["preview"] = (draw_axes(fl.copy(), px_l), draw_axes(fr.copy(), px_r))
+        self._progress(100, "Done")
+        return res
 
 
 class Recon3DWorker(_BaseWorker):
