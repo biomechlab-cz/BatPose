@@ -375,6 +375,7 @@ class CaptureTab(QWidget):
 
         self._setup_ui()
         self._refresh_state()
+        self._update_timing_limits()
 
     # ------------------------------------------------------------------
     # Public API
@@ -450,7 +451,7 @@ class CaptureTab(QWidget):
         """Make the running stream / live pose match the current crop + bypass state."""
         self._refresh_pose_wrappers()
         self._ensure_stream_matches_rois()
-        self._update_frame_setup_label()
+        self._update_timing_limits()
 
     def _ensure_stream_matches_rois(self) -> None:
         want = (self._effective_sensor_roi("left"), self._effective_sensor_roi("right"))
@@ -491,27 +492,117 @@ class CaptureTab(QWidget):
             inner = backend.inner if isinstance(backend, ROIBackend) else backend
             setattr(self, attr, wrap_backend(inner, self._live_pose_config(side)))
 
+    def _crop_size(self, side: str) -> tuple[int, int]:
+        """(w, h) of the frames this camera sends (applied crop, else full sensor)."""
+        crop = self._applied_crop(side) or self._effective_sensor_roi(side)
+        if crop is not None:
+            return int(crop[2]), int(crop[3])
+        sens = getattr(self._source, "sensor_size", None) or (1920, 1200)
+        return int(sens[0]), int(sens[1])
+
     def _update_frame_setup_label(self) -> None:
+        from app.capture.timing import USB3_BUDGET_MB_S, bandwidth_level, data_rate_mb_s
+
+        fps = float(self._fps_spin.value())
         if self._bypass_active():
             why = sorted(self._bypass_reasons) or ["manual"]
-            self._frame_setup_label.setText(
-                f"<b>Full frame</b> — crop & masks bypassed ({', '.join(why)})"
+            head = f"<b>Full frame</b> — crop & masks bypassed ({', '.join(why)})"
+        else:
+            parts = []
+            for side, tag in (("left", "L"), ("right", "R")):
+                crop = self._applied_crop(side) or self._effective_sensor_roi(side)
+                sens = getattr(self._source, "sensor_size", None)
+                if crop is None or (sens and tuple(crop) == (0, 0, sens[0], sens[1])):
+                    parts.append(f"{tag} full sensor")
+                else:
+                    parts.append(f"{tag} {crop[2]}×{crop[3]} @ ({crop[0]},{crop[1]})")
+            head = " · ".join(parts)
+            n_masks = len(self._preprocess.pose_config("left").masks) + len(
+                self._preprocess.pose_config("right").masks
             )
+            if n_masks:
+                head += f" · {n_masks} mask(s) from Preprocessing tab (live pose)"
+        rates = [data_rate_mb_s(*self._crop_size(s), fps) for s in ("left", "right")]
+        total = sum(rates)
+        color = {"ok": "#888", "high": "#e67e22", "over": "#e74c3c"}[bandwidth_level(total)]
+        limit, reason = getattr(self, "_timing_reason", (None, ""))
+        tail = (
+            f"<span style='color:{color}'>{rates[0]:.0f} + {rates[1]:.0f} MB/s "
+            f"(USB3 ≈ {USB3_BUDGET_MB_S:.0f} MB/s per controller)</span>"
+        )
+        if limit:
+            tail += f" · max {limit:.0f} fps ({reason})"
+        self._frame_setup_label.setText(f"{head}<br>{tail}")
+
+    # ------------------------------------------------------------------
+    # Frame rate ↔ exposure ↔ camera limits
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _settings():
+        from .board_widget import app_settings  # shared settings store (isolated in tests)
+
+        return app_settings()
+
+    def _timing_key(self) -> str:
+        serials = f"{self._left_combo.currentText()}-{self._right_combo.currentText()}"
+        sizes = "-".join(f"{w}x{h}" for w, h in (self._crop_size("left"), self._crop_size("right")))
+        return f"timing/max_fps/{serials}/{sizes}"
+
+    def _update_timing_limits(self, *_args) -> None:
+        """Keep frame rate and exposure consistent with each other and the cameras.
+
+        Exposure may use at most 95 % of the frame period; the frame rate is capped
+        by the exposure, the camera's reported maximum at this crop, the USB link,
+        and (before the cameras report) the last measured maximum.
+        """
+        if getattr(self, "_timing_busy", False):
             return
-        parts = []
-        for side, tag in (("left", "L"), ("right", "R")):
-            crop = self._applied_crop(side) or self._effective_sensor_roi(side)
-            sens = getattr(self._source, "sensor_size", None)
-            if crop is None or (sens and tuple(crop) == (0, 0, sens[0], sens[1])):
-                parts.append(f"{tag} full sensor")
-            else:
-                parts.append(f"{tag} {crop[2]}×{crop[3]} @ ({crop[0]},{crop[1]})")
-        n_masks = len(self._preprocess.left.masks) + len(self._preprocess.right.masks)
-        text = " · ".join(parts) + f" · {n_masks} mask(s)"
-        max_fps = getattr(self._source, "max_fps", None)
-        if max_fps:
-            text += f" · max ≈ {max_fps:.0f} fps"
-        self._frame_setup_label.setText(text)
+        from app.capture.timing import fps_limit, max_exposure_us
+
+        self._timing_busy = True
+        try:
+            exp_max = max(self._exposure_spin.minimum(), max_exposure_us(self._fps_spin.value()))
+            self._exposure_spin.setMaximum(exp_max)
+            self._exposure_spin.setToolTip(
+                f"Max {exp_max / 1000:.1f} ms at {self._fps_spin.value():.0f} fps "
+                "(95% of the frame period). Lower the frame rate for longer exposures."
+            )
+            remembered = None
+            if getattr(self._source, "max_fps", None) is None:
+                raw = self._settings().value(self._timing_key(), None)
+                remembered = float(raw) if raw else None
+            limit, reason = fps_limit(
+                self._exposure_spin.value(),
+                camera_max=getattr(self._source, "max_fps", None),
+                link_max=getattr(self._source, "link_max_fps", None),
+                remembered=remembered,
+            )
+            self._fps_spin.setMaximum(max(1.0, int(limit * 10) / 10))
+            self._fps_spin.setToolTip(
+                f"Max {limit:.1f} fps — limited by {reason}."
+                + (" Lower the exposure to go faster." if reason.startswith("exposure") else "")
+            )
+            self._timing_reason = (limit, reason)
+        finally:
+            self._timing_busy = False
+        self._update_frame_setup_label()
+
+    def _on_source_limits_known(self) -> None:
+        """First frame of a (re)started stream: adopt what the cameras really do."""
+        src = self._source
+        cam_max = getattr(src, "max_fps", None)
+        if cam_max:
+            link = getattr(src, "link_max_fps", None)
+            self._settings().setValue(self._timing_key(), min(cam_max, link or cam_max))
+        actual = float(getattr(src, "fps", self._fps_spin.value()) or 0.0)
+        if actual and abs(actual - self._fps_spin.value()) > 0.05:
+            self._fps_spin.setValue(actual)
+            self._status_label.setText(
+                f"Cameras run at {actual:.1f} fps (requested rate exceeds their limit "
+                "at this crop / exposure)."
+            )
+        self._update_timing_limits()
 
     def _on_edit_frame_setup(self) -> None:
         """Grab a full-frame snapshot (restarting full-frame if needed), then edit."""
@@ -543,6 +634,7 @@ class CaptureTab(QWidget):
                 frame_left,
                 frame_right,
                 hardware_sync=self._sync_check.isChecked(),
+                crop_only=True,
                 parent=self,
             )
             if dlg.exec():
@@ -551,27 +643,6 @@ class CaptureTab(QWidget):
                 self.preprocess_edited.emit(new)  # saved via the Preprocessing tab
         finally:
             self._set_auto_bypass("setup", False)  # restart with the (new) crop
-
-    def _dim_masked(self, left: np.ndarray, right: np.ndarray):
-        """Dim masked areas on preview copies (detection-only masks; recordings unchanged)."""
-        if self._bypass_active() or self._last_frame is None:
-            return left, right
-        out = []
-        for img, side in ((left, "left"), (right, "right")):
-            masks = self._preprocess.pose_config(side).masks
-            if not masks:
-                out.append(img)
-                continue
-            ox, oy = getattr(self._last_frame, f"roi_offset_{side}", (0, 0))
-            h, w = img.shape[:2]
-            img = img.copy()
-            for mx, my, mw, mh in masks:
-                x0, y0 = max(0, mx - ox), max(0, my - oy)
-                x1, y1 = min(w, mx - ox + mw), min(h, my - oy + mh)
-                if x1 > x0 and y1 > y0:
-                    img[y0:y1, x0:x1] = (img[y0:y1, x0:x1] * 0.35).astype(img.dtype)
-            out.append(img)
-        return out[0], out[1]
 
     def session_state(self) -> dict:
         return {
@@ -776,6 +847,9 @@ class CaptureTab(QWidget):
         self._exposure_spin.setValue(5000.0)
         self._exposure_spin.setSuffix(" µs")
         step3_form.addRow("Exposure:", self._exposure_spin)
+        # Frame rate and exposure cap each other (exposure ≤ 95 % of the period).
+        self._fps_spin.valueChanged.connect(self._update_timing_limits)
+        self._exposure_spin.valueChanged.connect(self._update_timing_limits)
 
         self._gain_spin = QDoubleSpinBox()
         self._gain_spin.setRange(0.0, 47.9)
@@ -815,16 +889,17 @@ class CaptureTab(QWidget):
         ctrl_layout.addWidget(out_group)
 
         # Camera crop (sensor ROI) + detection masks, edited on a live snapshot.
-        frame_group = QGroupBox("Frame setup (camera crop && masks)")
+        frame_group = QGroupBox("Frame setup (camera crop)")
         frame_v = QVBoxLayout(frame_group)
         self._frame_setup_label = QLabel("Full sensor · no masks")
         self._frame_setup_label.setWordWrap(True)
         self._frame_setup_label.setStyleSheet("color: #888; font-size: 10px;")
         frame_v.addWidget(self._frame_setup_label)
-        self._frame_setup_btn = QPushButton("Edit crop && masks…")
+        self._frame_setup_btn = QPushButton("Edit camera crop…")
         self._frame_setup_btn.setToolTip(
-            "Crop the camera sensor (fewer pixels sent → less bandwidth, higher max fps)\n"
-            "and mask areas out of person detection.  Opens on a full-frame snapshot."
+            "Crop the camera sensor: fewer pixels sent → less bandwidth, higher max fps.\n"
+            "Opens on a full-frame snapshot.  Detection masks and the MediaPipe ROI are\n"
+            "edited in the Preprocessing tab."
         )
         self._frame_setup_btn.clicked.connect(self._on_edit_frame_setup)
         frame_v.addWidget(self._frame_setup_btn)
@@ -1033,7 +1108,8 @@ class CaptureTab(QWidget):
 
         # Intrinsics: calibrate, or reuse a saved file and solve extrinsics only
         self._calib_intrinsics = IntrinsicsSourceWidget(
-            calibration_provider=lambda: self._calib_saved_path
+            calibration_provider=lambda: self._calib_saved_path,
+            serial_provider=self._camera_serials,
         )
         self._calib_intrinsics.lens_locked.connect(self._on_calib_lens_locked)
         board_v.addWidget(self._calib_intrinsics)
@@ -1440,30 +1516,11 @@ class CaptureTab(QWidget):
             self._out_edit.setText(path)
 
     def _on_start(self) -> None:
-        # Warn only when exposure exceeds 95% of the frame period.
-        # The camera firmware enforces the hard limit itself; this warning
-        # catches configurations that leave almost no headroom for the
-        # hardware trigger handshake on the secondary camera.
-        if _PYSPIN_AVAILABLE and self._sync_check.isChecked():
-            fps = self._fps_spin.value()
-            exposure_us = self._exposure_spin.value()
-            frame_period_us = 1_000_000.0 / fps
-            usage_pct = exposure_us / frame_period_us * 100.0
-            if usage_pct > 95.0:
-                ans = QMessageBox.question(
-                    self,
-                    "Exposure near frame-period limit",
-                    f"At {fps:.0f} fps the frame period is {frame_period_us / 1000:.1f} ms. "
-                    f"A {exposure_us / 1000:.1f} ms exposure uses <b>{usage_pct:.0f}%</b> of "
-                    f"that, leaving under 5% for the hardware trigger handshake.<br><br>"
-                    "The secondary camera may miss triggers at this setting.<br><br>"
-                    "Continue anyway?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if ans == QMessageBox.StandardButton.No:
-                    return
-
-        source = self._build_source()
+        try:
+            source = self._build_source()
+        except Exception as exc:  # e.g. camera SDK error — show it, don't crash
+            QMessageBox.warning(self, "Cannot start cameras", str(exc))
+            return
         if source is None:
             return
 
@@ -1533,7 +1590,11 @@ class CaptureTab(QWidget):
 
         self._sync_history.clear()
         self._fps_spin.setValue(new_fps)
-        source = self._build_source()
+        try:
+            source = self._build_source()
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot restart cameras", str(exc))
+            source = None
         if source is None:
             self._status_label.setText("Restart failed — could not rebuild the capture source.")
             return False
@@ -1574,7 +1635,7 @@ class CaptureTab(QWidget):
         if self._frame_setup_dirty:  # source started: applied crop / max fps now known
             self._frame_setup_dirty = False
             self._refresh_pose_wrappers()
-            self._update_frame_setup_label()
+            self._on_source_limits_known()
         self._maybe_open_frame_setup(frame)
 
         # Feed a pending "Set coordinate system" collection (mode-independent;
@@ -1928,6 +1989,7 @@ class CaptureTab(QWidget):
             self._on_calib_close_clicked()
             return
 
+        self._calib_intrinsics.refresh_library()  # cameras / serials may have changed
         # Opening calibration mode — full frame, no masks (the board may be anywhere
         # on the sensor).  Set before _apply_calib_open so a frame-rate restart there
         # already comes up full-frame; otherwise restart here.
@@ -2427,6 +2489,13 @@ class CaptureTab(QWidget):
                 f"<span style='color:#e67e22'>⚠ Board config error: {exc}</span>"
             )
 
+    def _camera_serials(self) -> tuple[str | None, str | None]:
+        """Serials of the cameras at the left / right positions (actual if streaming)."""
+        live = getattr(self._source, "serials", None) or {}
+        left = live.get("left") or self._left_combo.currentText().strip() or None
+        right = live.get("right") or self._right_combo.currentText().strip() or None
+        return left, right
+
     def _live_board_cfg(self) -> dict:
         return self._calib_board.board_cfg()
 
@@ -2822,6 +2891,9 @@ class CaptureTab(QWidget):
             all_det_l=list(self._calib_left_dets),
             all_det_r=list(self._calib_right_dets),
             intrinsics_path=self._calib_intrinsics.intrinsics_path(),
+            camera_serials=dict(zip(("left", "right"), self._camera_serials()))
+            if all(self._camera_serials())
+            else None,
         )
         self._calib_worker.finished.connect(self._calib_worker.deleteLater)
         self._calib_worker.progress.connect(self._on_calib_progress)
@@ -3201,7 +3273,6 @@ class CaptureTab(QWidget):
         self, left: np.ndarray, right: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         """Draw the cached world-frame triad onto preview copies, if set."""
-        left, right = self._dim_masked(left, right)
         if self._world_axes_px is None:
             return left, right
         px_l, px_r = self._world_axes_px

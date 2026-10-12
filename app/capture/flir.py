@@ -255,8 +255,15 @@ def _apply_sensor_roi(
     try:
         cam.OffsetX.SetValue(0)
         cam.OffsetY.SetValue(0)
-        w_s = _snap(min(w, max_w), cam.Width)
-        h_s = _snap(min(h, max_h), cam.Height)
+        from .preprocess import MEDIAPIPE_MIN_PX
+
+        w_s = _snap(min(max(w, MEDIAPIPE_MIN_PX), max_w), cam.Width)
+        h_s = _snap(min(max(h, MEDIAPIPE_MIN_PX), max_h), cam.Height)
+        # snapping rounds down — step back up if that crossed the minimum
+        while w_s < min(MEDIAPIPE_MIN_PX, max_w):
+            w_s += max(1, int(cam.Width.GetInc()))
+        while h_s < min(MEDIAPIPE_MIN_PX, max_h):
+            h_s += max(1, int(cam.Height.GetInc()))
         cam.Width.SetValue(w_s)
         cam.Height.SetValue(h_s)
         x_s = _snap(min(max(0, x), max_w - w_s), cam.OffsetX)
@@ -618,7 +625,10 @@ class FlirCapture(BaseCapture):
             "right": None,
         }
         self.sensor_size: tuple[int, int] | None = None
-        self.max_fps: float | None = None
+        self.max_fps: float | None = None  # camera limit at this crop / exposure
+        self.link_max_fps: float | None = None  # USB link throughput limit at this crop
+        self.requested_fps = float(fps)
+        self.serials: dict[str, str | None] = {"left": serial_left, "right": serial_right}
 
     def start(self) -> None:
         import PySpin
@@ -683,34 +693,26 @@ class FlirCapture(BaseCapture):
                 f"(Spinnaker detail: {exc})"
             ) from exc
 
-        if self._sync:
-            prim = self._cam_left if self._primary == "left" else self._cam_right
-            sec = self._cam_right if self._primary == "left" else self._cam_left
-            prim_label = self._primary  # "left" or "right"
-            sec_label = "right" if self._primary == "left" else "left"
-            _log.debug("start: configure primary (%s)", prim_label)
-            _configure_primary(
-                prim, self._fps_val, self._exposure_us, self._gain_db, label=prim_label
+        self._read_serials()
+        # Configure + start acquisition.  A Spinnaker error here (e.g. a frame rate
+        # or exposure the camera rejects) must surface as a readable error, not take
+        # the app down.  Teardown runs after the except block has unwound, so no
+        # camera handle from the configure frame is still alive at ReleaseInstance.
+        setup_error: str | None = None
+        try:
+            self._configure_and_begin()
+        except PySpin.SpinnakerException as exc:
+            setup_error = str(exc)
+        if setup_error is not None:
+            _log.error("start: camera setup failed (%s)", setup_error)
+            self._release_system_after_failed_start()
+            raise RuntimeError(
+                "The cameras rejected the capture settings "
+                f"({self._fps_val:.0f} fps, exposure {self._exposure_us / 1000:.1f} ms).\n\n"
+                "Lower the frame rate or the exposure (exposure must fit in the frame "
+                "period), or reduce the camera crop, then start again.\n\n"
+                f"(Spinnaker detail: {setup_error})"
             )
-            _log.debug("start: configure secondary (%s)", sec_label)
-            _configure_secondary(sec, self._exposure_us, self._gain_db, label=sec_label)
-            self._configure_streams()
-            # Secondary must begin acquisition before primary sends its first trigger
-            _log.debug("start: BeginAcquisition secondary")
-            sec.BeginAcquisition()
-            _log.debug("start: BeginAcquisition primary")
-            prim.BeginAcquisition()
-        else:
-            for label, cam in (("left", self._cam_left), ("right", self._cam_right)):
-                _log.debug("start: configure freerun %s", label)
-                _configure_freerun(
-                    cam, self._fps_val, self._exposure_us, self._gain_db, label=label
-                )
-            # Chunk data / buffer mode must be set before either camera acquires.
-            self._configure_streams()
-            for label, cam in (("left", self._cam_left), ("right", self._cam_right)):
-                _log.debug("start: BeginAcquisition %s", label)
-                cam.BeginAcquisition()
 
         # Drop transient local camera references (prim/sec or the freerun loop
         # vars) before warmup.  If warmup aborts and releases the System, PySpin
@@ -768,7 +770,7 @@ class FlirCapture(BaseCapture):
         at full sensor (where the requested rate may exceed the maximum and get
         clamped).  A smaller ROI raises the maximum, so the rate is set again.
         """
-        max_rates = []
+        max_rates, link_rates, applied_rates = [], [], []
         for side, cam in (("left", self._cam_left), ("right", self._cam_right)):
             applied, size = _apply_sensor_roi(cam, self._requested_roi[side], label=side)
             self.sensor_roi[side] = applied
@@ -779,15 +781,39 @@ class FlirCapture(BaseCapture):
                     max_rate = float(cam.AcquisitionFrameRate.GetMax())
                     max_rates.append(max_rate)
                     cam.AcquisitionFrameRate.SetValue(min(float(self._fps_val), max_rate))
+                    applied_rates.append(float(cam.AcquisitionFrameRate.GetValue()))
+                else:
+                    # Hardware-triggered secondary: its achievable rate (exposure +
+                    # readout at this crop) bounds the pair too.
+                    max_rates.append(float(cam.AcquisitionResultingFrameRate.GetValue()))
             except Exception as exc:
-                _log.debug("roi[%s]: frame rate re-apply failed (%s)", side, exc)
+                _log.debug("roi[%s]: frame rate limits unavailable (%s)", side, exc)
+            try:
+                link = float(cam.DeviceLinkThroughputLimit.GetValue())  # bytes / s
+                if applied[2] and applied[3]:
+                    link_rates.append(link / (applied[2] * applied[3]))  # Bayer8: 1 B/px
+            except Exception:
+                pass
         self.max_fps = min(max_rates) if max_rates else None
-        if self.max_fps is not None and self.max_fps < self._fps_val:
+        self.link_max_fps = min(link_rates) if link_rates else None
+        if applied_rates and min(applied_rates) < self._fps_val - 0.01:
+            # The camera clamped the rate: run (and record) at what it really does,
+            # so frame pairing and the video's fps tag stay correct.
             _log.warning(
-                "roi: requested %.1f fps exceeds the camera maximum %.1f fps",
+                "fps: requested %.1f, camera runs %.1f (max %.1f at this crop/exposure)",
                 self._fps_val,
-                self.max_fps,
+                min(applied_rates),
+                self.max_fps or 0.0,
             )
+            self._fps_val = min(applied_rates)
+
+    def _read_serials(self) -> None:
+        """Actual serial numbers (also when the cameras were picked by index)."""
+        for side, cam in (("left", self._cam_left), ("right", self._cam_right)):
+            try:
+                self.serials[side] = str(cam.TLDevice.DeviceSerialNumber.GetValue())
+            except Exception:
+                pass
 
     def _roi_offset(self, side: str) -> tuple[int, int]:
         roi = self.sensor_roi.get(side)
@@ -901,6 +927,10 @@ class FlirCapture(BaseCapture):
                 list(self.sensor_roi["right"]) if self.sensor_roi["right"] else None
             ),
             "max_fps": self.max_fps,
+            "link_max_fps": self.link_max_fps,
+            "requested_fps": self.requested_fps,
+            "serial_left": self.serials.get("left"),
+            "serial_right": self.serials.get("right"),
         }
 
     def _warmup_white_balance(self, warmup_frames: int = 30) -> None:
@@ -994,6 +1024,37 @@ class FlirCapture(BaseCapture):
             "Check it is powered on and its USB 3.0 cable is securely connected, "
             "then click 'Detect cameras' and Start again."
         )
+
+    def _configure_and_begin(self) -> None:
+        """Configure both cameras (trigger, exposure, crop, streams) and begin acquisition."""
+        if self._sync:
+            prim = self._cam_left if self._primary == "left" else self._cam_right
+            sec = self._cam_right if self._primary == "left" else self._cam_left
+            prim_label = self._primary  # "left" or "right"
+            sec_label = "right" if self._primary == "left" else "left"
+            _log.debug("start: configure primary (%s)", prim_label)
+            _configure_primary(
+                prim, self._fps_val, self._exposure_us, self._gain_db, label=prim_label
+            )
+            _log.debug("start: configure secondary (%s)", sec_label)
+            _configure_secondary(sec, self._exposure_us, self._gain_db, label=sec_label)
+            self._configure_streams()
+            # Secondary must begin acquisition before primary sends its first trigger
+            _log.debug("start: BeginAcquisition secondary")
+            sec.BeginAcquisition()
+            _log.debug("start: BeginAcquisition primary")
+            prim.BeginAcquisition()
+        else:
+            for label, cam in (("left", self._cam_left), ("right", self._cam_right)):
+                _log.debug("start: configure freerun %s", label)
+                _configure_freerun(
+                    cam, self._fps_val, self._exposure_us, self._gain_db, label=label
+                )
+            # Chunk data / buffer mode must be set before either camera acquires.
+            self._configure_streams()
+            for label, cam in (("left", self._cam_left), ("right", self._cam_right)):
+                _log.debug("start: BeginAcquisition %s", label)
+                cam.BeginAcquisition()
 
     def _release_system_after_failed_start(self) -> None:
         """Tear down partially-acquired Spinnaker handles when start() aborts.

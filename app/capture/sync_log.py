@@ -49,8 +49,9 @@ def mask_invalid(conf: np.ndarray, invalid: np.ndarray) -> np.ndarray:
 
 def recording_info_path(video_left: str, video_right: str) -> str:
     """'<prefix>_sync.json' for a '<prefix>_left.avi' / '<prefix>_right.avi' pair."""
-    base = os.path.commonprefix([video_left, video_right]).rstrip("_")
-    return f"{base}_sync.json"
+    from .recording_paths import sync_summary_path
+
+    return sync_summary_path(video_left, video_right)
 
 
 def load_recording_info(video_left: str, video_right: str) -> dict | None:
@@ -74,3 +75,14 @@ def sensor_roi(info: dict | None, side: str) -> tuple[int, int, int, int] | None
     if not roi or len(roi) != 4:
         return None
     return tuple(int(v) for v in roi)
+
+
+def recording_info_for_video(video: str) -> tuple[dict | None, str | None]:
+    """``(info, side)`` for one video of a ``<prefix>_left/_right`` pair, else (None, None)."""
+    stem, ext = os.path.splitext(video)
+    for side, other in (("left", "right"), ("right", "left")):
+        if stem.endswith(f"_{side}"):
+            sibling = f"{stem[: -len(side)]}{other}{ext}"
+            pair = (video, sibling) if side == "left" else (sibling, video)
+            return load_recording_info(*pair), side
+    return None, None

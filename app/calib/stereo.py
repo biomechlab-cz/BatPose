@@ -1163,6 +1163,7 @@ def run_calibration_pipeline(
     masks_left: tuple | list = (),
     masks_right: tuple | list = (),
     fixed_intrinsics: dict | None = None,
+    camera_serials: dict | None = None,
 ) -> str | None:
     """
     Full calibration pipeline: frame extraction → stereo calibration → save.
@@ -1283,6 +1284,8 @@ def run_calibration_pipeline(
         )
     if fixed_intrinsics is not None:
         calib_data["intrinsics_source"] = fixed_intrinsics.get("source")
+    if camera_serials:
+        calib_data["camera_serials"] = dict(camera_serials)
 
     if cancel_check and cancel_check():
         return None
@@ -1330,6 +1333,10 @@ def save_calibration(calib_data: dict, board_cfg: dict, output_path: str) -> Non
     # Set when the intrinsics were reused from another file (extrinsics-only run).
     if calib_data.get("intrinsics_source"):
         out["intrinsics_source"] = str(calib_data["intrinsics_source"])
+    # Which physical cameras were left / right (serials) — keys the intrinsics library.
+    serials = calib_data.get("camera_serials")
+    if serials and serials.get("left") and serials.get("right"):
+        out["camera_serials"] = {"left": str(serials["left"]), "right": str(serials["right"])}
 
     # Optional floor-board world frame (set via "Set coordinate system").
     # When present, the recon pipeline expresses pose3d in this frame; when
@@ -1396,4 +1403,6 @@ def load_calibration(path: str) -> dict[str, Any]:
         "world_frame": data.get("world_frame"),
         # Path of the intrinsics file reused for an extrinsics-only run (None if not).
         "intrinsics_source": data.get("intrinsics_source"),
+        # {"left": serial, "right": serial} when known (None for older files).
+        "camera_serials": data.get("camera_serials"),
     }

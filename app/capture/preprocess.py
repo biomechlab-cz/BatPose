@@ -30,6 +30,10 @@ Rect = tuple[int, int, int, int]
 
 PREPROCESS_FILENAME = "preprocess.json"
 
+#: Smallest camera crop side (px): MediaPipe's pose landmark model takes 256×256
+#: input, so a smaller crop would only be upscaled (no detail gained).
+MEDIAPIPE_MIN_PX = 256
+
 
 def _as_rect(value: object) -> Rect:
     if not isinstance(value, (list, tuple)) or len(value) != 4:
@@ -59,8 +63,13 @@ class CameraPreprocess:
             object.__setattr__(self, "roi", roi)
         if self.sensor_roi is not None:
             sroi = _as_rect(self.sensor_roi)
-            if sroi[2] <= 0 or sroi[3] <= 0 or sroi[0] < 0 or sroi[1] < 0:
-                raise ValueError(f"sensor ROI must be a non-empty rectangle, got {sroi!r}")
+            if sroi[0] < 0 or sroi[1] < 0:
+                raise ValueError(f"sensor ROI offset must be ≥ 0, got {sroi!r}")
+            if sroi[2] < MEDIAPIPE_MIN_PX or sroi[3] < MEDIAPIPE_MIN_PX:
+                raise ValueError(
+                    f"camera crop must be at least {MEDIAPIPE_MIN_PX}×{MEDIAPIPE_MIN_PX} px "
+                    f"(MediaPipe's input size), got {sroi[2]}×{sroi[3]}"
+                )
             object.__setattr__(self, "sensor_roi", sroi)
 
     @property

@@ -195,6 +195,18 @@ def reconstruct3d(
     if cancel_check and cancel_check():
         return None
 
+    # Per-joint rejection reasons (low 2D confidence vs reprojection error), so a
+    # body part missing from the 3D result can be explained.
+    from .diagnostics import joint_rejection_stats
+
+    joint_stats = joint_rejection_stats(
+        conf_left[:T_frames, :P],
+        conf_right[:T_frames, :P],
+        repro_arr,
+        min_conf,
+        max_reproj_err,
+    )
+
     if no_smooth:
         if progress_cb:
             progress_cb(85, "Temporal smoothing skipped (disabled).")
@@ -249,6 +261,7 @@ def reconstruct3d(
         # "opencv" → camera-1 frame (consumers apply the X,Z,-Y swap, as before).
         "coordinate_frame": coordinate_frame,
         "world_frame": world_frame,
+        "joint_stats": joint_stats,
     }
 
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)

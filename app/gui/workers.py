@@ -64,13 +64,19 @@ LENS_MODELS = [
 ]
 
 
-def _load_fixed_intrinsics(path: str | None) -> dict | None:
-    """Load reusable intrinsics for an extrinsics-only calibration (None = calibrate)."""
-    if not path:
-        return None
-    from app.calib.intrinsics import load_intrinsics
+def _load_fixed_intrinsics(spec) -> dict | None:
+    """Load reusable intrinsics for an extrinsics-only calibration (None = calibrate).
 
-    return load_intrinsics(path)
+    *spec* is a file path (intrinsics.yml / calibration.yml) or
+    ``("library", serial_left, serial_right)`` for the per-camera library.
+    """
+    if not spec:
+        return None
+    from app.calib.intrinsics import load_intrinsics, load_library_intrinsics
+
+    if isinstance(spec, (tuple, list)) and spec and spec[0] == "library":
+        return load_library_intrinsics(spec[1], spec[2])
+    return load_intrinsics(spec)
 
 
 class CalibWorker(_BaseWorker):
@@ -90,10 +96,12 @@ class CalibWorker(_BaseWorker):
         lens_model: int = 0,  # index into LENS_MODELS (0=standard, 1=wide, 2=fisheye)
         masks_left: tuple | list = (),
         masks_right: tuple | list = (),
-        intrinsics_path: str | None = None,  # reuse saved intrinsics → extrinsics only
+        intrinsics_path=None,  # file path or ("library", serial_l, serial_r) → extrinsics only
+        camera_serials: dict | None = None,  # {"left": serial, "right": serial}
         parent=None,
     ):
         super().__init__(parent)
+        self._camera_serials = camera_serials
         self._video_left = video_left
         self._video_right = video_right
         self._board_cfg = board_cfg
@@ -152,6 +160,7 @@ class CalibWorker(_BaseWorker):
             masks_left=self._masks_left,
             masks_right=self._masks_right,
             fixed_intrinsics=fixed_intrinsics,
+            camera_serials=self._camera_serials,
         )
         return result
 
@@ -242,6 +251,10 @@ class Pose2DWorker(_BaseWorker):
             """Process one camera video in its own thread with its own backend."""
             preprocess = self._preprocess[label]
             crop = sensor_roi(rec_info, label)
+            if crop is not None:
+                self.progress.emit(0, f"[{label.upper()}] camera crop offset {crop[:2]} applied")
+            elif rec_info is None:
+                self.progress.emit(0, f"[{label.upper()}] no recording info (_sync.json) found")
             if crop is not None and preprocess is not None:
                 preprocess = preprocess.shifted(-crop[0], -crop[1], crop[2], crop[3])
             backend = wrap_backend(self._make_backend(), preprocess)
@@ -406,18 +419,16 @@ class CaptureWorker(_BaseWorker):
     @staticmethod
     def _timestamps_path(out_left: str, out_right: str) -> str:
         """Derive the sidecar CSV path (e.g. '…/session_timestamps.csv')."""
-        import os
+        from app.capture.recording_paths import timestamps_path
 
-        base = os.path.commonprefix([out_left, out_right]).rstrip("_")
-        return f"{base}_timestamps.csv"
+        return timestamps_path(out_left, out_right)
 
     @staticmethod
     def _sync_summary_path(out_left: str, out_right: str) -> str:
         """Derive the sync summary path (e.g. '…/session_sync.json')."""
-        import os
+        from app.capture.recording_paths import sync_summary_path
 
-        base = os.path.commonprefix([out_left, out_right]).rstrip("_")
-        return f"{base}_sync.json"
+        return sync_summary_path(out_left, out_right)
 
     # ------------------------------------------------------------------
     # Per-camera writer thread
@@ -729,10 +740,12 @@ class LiveCalibWorker(_BaseWorker):
         lens_model: int = 0,  # 0=standard, 1=wide-angle, 2=fisheye
         all_det_l: list | None = None,  # DetectionResult list — left intrinsics pool
         all_det_r: list | None = None,  # DetectionResult list — right intrinsics pool
-        intrinsics_path: str | None = None,  # reuse saved intrinsics → extrinsics only
+        intrinsics_path=None,  # file path or ("library", serial_l, serial_r) → extrinsics only
+        camera_serials: dict | None = None,  # {"left": serial, "right": serial}
         parent=None,
     ):
         super().__init__(parent)
+        self._camera_serials = camera_serials
         self._selections = selections
         self._img_size = img_size
         self._board_cfg = board_cfg
@@ -778,6 +791,8 @@ class LiveCalibWorker(_BaseWorker):
             return None
         if fixed_intrinsics is not None:
             calib["intrinsics_source"] = fixed_intrinsics["source"]
+        if self._camera_serials:
+            calib["camera_serials"] = dict(self._camera_serials)
 
         save_calibration(calib, self._board_cfg, self._output_path)
         return self._output_path

@@ -156,3 +156,115 @@ def describe(intr: dict) -> str:
         parts.append(f"RMS L {rl:.2f} / R {rr:.2f} px")
     parts.append(Path(intr["source"]).name)
     return " · ".join(parts)
+
+
+# ── Per-camera library (one file per camera serial) ─────────────────────────
+
+CAMERA_KIND = "batpose-camera-intrinsics"
+
+
+def default_library_dir() -> Path:
+    return Path.home() / ".config" / "BatPose" / "intrinsics"
+
+
+def library_path(serial: str, library_dir: str | Path | None = None) -> Path:
+    safe = "".join(ch for ch in str(serial) if ch.isalnum() or ch in "-_") or "unknown"
+    return Path(library_dir or default_library_dir()) / f"{safe}.yml"
+
+
+def save_camera_intrinsics(
+    calib: dict,
+    serials: dict[str, str],
+    library_dir: str | Path | None = None,
+    board_cfg: dict | None = None,
+) -> list[Path]:
+    """Store each camera's K / D under its serial number (``<library>/<serial>.yml``).
+
+    *calib* is a calibration dict (``K1, D1, K2, D2, image_size, lens_model`` and
+    optionally per-camera RMS); *serials* maps ``"left"`` / ``"right"`` to serials.
+    Intrinsics belong to a physical camera + lens, so keying them by serial keeps
+    them valid when the cameras are swapped between the left and right positions.
+    """
+    quality = calib.get("quality") or {}
+    written = []
+    for side, k_key, d_key, rms_key in (
+        ("left", "K1", "D1", "rms_left"),
+        ("right", "K2", "D2", "rms_right"),
+    ):
+        serial = serials.get(side)
+        if not serial:
+            raise ValueError(f"No serial number for the {side} camera.")
+        out = {
+            "kind": CAMERA_KIND,
+            "version": INTRINSICS_VERSION,
+            "serial": str(serial),
+            "created": datetime.now().isoformat(timespec="seconds"),
+            "lens_model": calib.get("lens_model", "standard"),
+            "image_size": [int(v) for v in calib["image_size"]],
+            "board_cfg": board_cfg if board_cfg is not None else calib.get("board_cfg"),
+            "K": np.asarray(calib[k_key], dtype=np.float64).tolist(),
+            "D": np.asarray(calib[d_key], dtype=np.float64).tolist(),
+            "rms": _rms(calib.get(rms_key, quality.get(rms_key))),
+        }
+        path = library_path(serial, library_dir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as fh:
+            yaml.dump(out, fh, default_flow_style=False, sort_keys=False)
+        written.append(path)
+    return written
+
+
+def load_camera_intrinsics(serial: str, library_dir: str | Path | None = None) -> dict | None:
+    """One camera's library entry, or None if the library has no file for *serial*."""
+    path = library_path(serial, library_dir)
+    if not path.is_file():
+        return None
+    with open(path) as fh:
+        data = yaml.safe_load(fh)
+    if not isinstance(data, dict) or data.get("kind") != CAMERA_KIND:
+        raise ValueError(f"{path.name}: not a camera intrinsics file")
+    return data
+
+
+def load_library_intrinsics(
+    serial_left: str, serial_right: str, library_dir: str | Path | None = None
+) -> dict:
+    """Intrinsics for the cameras now at the left / right positions, by serial.
+
+    Returns the same structure as :func:`load_intrinsics`, so it can be passed as
+    ``fixed_intrinsics``.  Raises ``ValueError`` naming any camera that has no
+    library entry, or when the two entries are not compatible.
+    """
+    entries = {}
+    missing = []
+    for side, serial in (("left", serial_left), ("right", serial_right)):
+        entry = load_camera_intrinsics(serial, library_dir) if serial else None
+        if entry is None:
+            missing.append(f"{side} ({serial or 'unknown serial'})")
+        entries[side] = entry
+    if missing:
+        raise ValueError(
+            "No saved intrinsics for camera " + " and ".join(missing) + " in the library "
+            f"({Path(library_dir or default_library_dir())}). Calibrate intrinsics once and "
+            "use 'Save intrinsics to library'."
+        )
+    left, right = entries["left"], entries["right"]
+    if left["lens_model"] != right["lens_model"]:
+        raise ValueError("The two cameras' saved intrinsics use different lens models.")
+    if list(left["image_size"]) != list(right["image_size"]):
+        raise ValueError("The two cameras' saved intrinsics have different image sizes.")
+    out = {
+        "lens_model": left["lens_model"],
+        "image_size": tuple(int(v) for v in left["image_size"]),
+        "K1": np.array(left["K"], dtype=np.float64),
+        "D1": np.array(left["D"], dtype=np.float64),
+        "K2": np.array(right["K"], dtype=np.float64),
+        "D2": np.array(right["D"], dtype=np.float64),
+        "rms_left": _rms(left.get("rms")),
+        "rms_right": _rms(right.get("rms")),
+        "source": f"library: {serial_left} (left), {serial_right} (right)",
+        "serials": {"left": str(serial_left), "right": str(serial_right)},
+    }
+    if out["D1"].size != out["D2"].size:
+        raise ValueError("The two cameras' saved intrinsics use different distortion models.")
+    return out

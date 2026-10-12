@@ -32,6 +32,7 @@ class FrameSetupDialog(QDialog):
         frame_left: np.ndarray,
         frame_right: np.ndarray,
         hardware_sync: bool = False,
+        crop_only: bool = False,
         parent=None,
     ):
         super().__init__(parent)
@@ -58,19 +59,30 @@ class FrameSetupDialog(QDialog):
         self._right.set_config(settings.right)
         self._left.set_image(frame_left)
         self._right.set_image(frame_right)
+        if crop_only:
+            self._left.set_crop_only()
+            self._right.set_crop_only()
+            self.setWindowTitle("Camera crop")
+            hint.setText(
+                "Draw the <b>camera crop</b> (blue): the cameras send only these pixels — "
+                "less USB bandwidth and CPU, and fewer rows allow a higher frame rate. "
+                "Minimum 256×256 px. It is bypassed automatically for calibration and for "
+                "setting the origin. Detection masks and the MediaPipe ROI are edited in "
+                "the Preprocessing tab."
+            )
         self._left.changed.connect(lambda: self._on_panel_changed(self._left, self._right))
         self._right.changed.connect(lambda: self._on_panel_changed(self._right, self._left))
         panels.addWidget(self._left)
         panels.addWidget(self._right)
         root.addLayout(panels, stretch=1)
 
-        self._same_height = QCheckBox("Same crop height for both cameras")
+        self._same_height = QCheckBox("Same row count (crop height) for both cameras")
         self._same_height.setToolTip(
             "Copy the crop height (number of rows) to the other camera when one changes.\n"
             "With hardware sync the secondary camera is triggered by the primary, so a\n"
             "taller crop on the secondary may not keep up with the primary's frame rate."
         )
-        self._same_height.toggled.connect(self._update_warning)
+        self._same_height.toggled.connect(self._on_same_height_toggled)
         root.addWidget(self._same_height)
         self._warning = QLabel("")
         self._warning.setWordWrap(True)
@@ -115,6 +127,17 @@ class FrameSetupDialog(QDialog):
             dst.set_sensor_roi(new)
         finally:
             self._mirroring = False
+        self._update_warning()
+
+    def _on_same_height_toggled(self, checked: bool) -> None:
+        """Ticking it syncs the right camera to the left one right away."""
+        if checked:
+            src, dst = (
+                (self._left, self._right)
+                if self._left.config.sensor_roi is not None
+                else (self._right, self._left)
+            )
+            self._on_panel_changed(src, dst)
         self._update_warning()
 
     def _update_warning(self, *_args) -> None:

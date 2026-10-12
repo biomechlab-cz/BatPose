@@ -70,6 +70,8 @@ class SimulatorCapture(BaseCapture):
             for side, r in (("left", sensor_roi_left), ("right", sensor_roi_right))
         }
         self.max_fps = None
+        self.link_max_fps = None
+        self.serials = {"left": "SIM-LEFT", "right": "SIM-RIGHT"}
         self._realtime = realtime
         self._started = False
         self._frame_index = 0  # exposures generated
@@ -126,6 +128,8 @@ class SimulatorCapture(BaseCapture):
     def sync_info(self) -> dict:
         """Recording-level facts for ``<prefix>_sync.json`` (mirrors FlirCapture)."""
         return {
+            "serial_left": self.serials["left"],
+            "serial_right": self.serials["right"],
             "sensor_size": list(self.sensor_size),
             "sensor_roi_left": list(self.sensor_roi["left"]) if self.sensor_roi["left"] else None,
             "sensor_roi_right": (

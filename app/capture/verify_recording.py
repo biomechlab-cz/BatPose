@@ -46,8 +46,9 @@ def _frame_count(path: str) -> int:
 
 
 def _timestamps_path(left: str, right: str) -> str:
-    base = os.path.commonprefix([left, right]).rstrip("_")
-    return f"{base}_timestamps.csv"
+    from .recording_paths import timestamps_path
+
+    return timestamps_path(left, right)
 
 
 def _rate_jitter(jitter_us: float) -> str:

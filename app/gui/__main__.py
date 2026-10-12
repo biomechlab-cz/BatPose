@@ -23,6 +23,46 @@ def _set_windows_app_id() -> None:
         pass  # cosmetic only — never block startup on this
 
 
+_CRASH_LOG = Path.home() / ".config" / "BatPose" / "crash.log"
+_crash_fh = None  # kept open for faulthandler for the life of the process
+
+
+def _install_crash_logging() -> None:
+    """Record Python errors and native crashes to ~/.config/BatPose/crash.log.
+
+    ``faulthandler`` dumps the Python stack of every thread on a native crash
+    (e.g. inside the camera SDK), which otherwise just closes the window; the
+    excepthook appends unhandled Python exceptions.  Best-effort: never blocks
+    startup.
+    """
+    global _crash_fh
+    import datetime
+    import faulthandler
+    import traceback
+
+    try:
+        _CRASH_LOG.parent.mkdir(parents=True, exist_ok=True)
+        _crash_fh = open(_CRASH_LOG, "a", encoding="utf-8")  # noqa: SIM115
+        stamp = datetime.datetime.now().isoformat(timespec="seconds")
+        _crash_fh.write(f"\n=== BatPose started {stamp} ===\n")
+        _crash_fh.flush()
+        faulthandler.enable(file=_crash_fh, all_threads=True)
+    except Exception:
+        return
+
+    previous = sys.excepthook
+
+    def _hook(exc_type, exc, tb):
+        try:
+            _crash_fh.write("".join(traceback.format_exception(exc_type, exc, tb)))
+            _crash_fh.flush()
+        except Exception:
+            pass
+        previous(exc_type, exc, tb)
+
+    sys.excepthook = _hook
+
+
 def _load_app_icon(icon_path: Path):
     """Build a QIcon from the SVG with several raster sizes baked in.
 
@@ -64,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     # Set the Windows taskbar grouping identity before the QApplication so the
     # taskbar adopts our window icon rather than python.exe's.
     _set_windows_app_id()
+    _install_crash_logging()
 
     # Share a single OpenGL context across all widgets.  Without this, a second
     # pyqtgraph GLViewWidget (e.g. the fullscreen 3D pop-out alongside the inline

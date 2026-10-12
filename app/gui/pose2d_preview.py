@@ -81,6 +81,20 @@ def derive_pose2d_paths(pose3d_path: str) -> tuple[str | None, str | None]:
     )
 
 
+def keypoints_in_video_pixels(kps: np.ndarray, conf: np.ndarray, meta: dict) -> np.ndarray:
+    """Pose2D keypoints → pixel coordinates of the (possibly camera-cropped) video.
+
+    Pose files store full-sensor pixels; a recording made with a camera crop has
+    smaller frames whose pixel (0, 0) is sensor pixel ``meta["sensor_roi"][:2]``.
+    """
+    roi = (meta or {}).get("sensor_roi")
+    if not roi:
+        return kps
+    from app.capture.preprocess import to_full_sensor
+
+    return to_full_sensor(kps, conf, (-int(roi[0]), -int(roi[1])))
+
+
 def _draw_overlay(frame: np.ndarray, kps_t: np.ndarray, conf_t: np.ndarray) -> None:
     """Draw COCO-17 skeleton on *frame* in place. kps_t: [P,17,2], conf_t: [P,17]."""
     if kps_t.ndim != 3 or kps_t.shape[-1] != 2:
@@ -336,8 +350,8 @@ class Pose2DPreview(QWidget):
         try:
             from app.pose2d.pipeline import load_pose2d
 
-            kps, conf, _meta = load_pose2d(path)
-            return kps, conf
+            kps, conf, meta = load_pose2d(path)
+            return keypoints_in_video_pixels(kps, conf, meta), conf
         except Exception:
             return None, None
 

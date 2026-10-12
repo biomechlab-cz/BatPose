@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.capture.preprocess import (
+    MEDIAPIPE_MIN_PX,
     CameraPreprocess,
     PreprocessSettings,
     Rect,
@@ -88,6 +89,11 @@ class _CameraPanel(QWidget):
         self.side = side
         self._still = still
         self._sensor_item: pg.RectROI | None = None
+        # Camera-cropped recording: (x, y) of the video inside the full sensor and the
+        # sensor size, from the recording's _sync.json.  Frames are shown on a
+        # full-sensor canvas so every rectangle is stored in sensor pixels.
+        self._video_crop: tuple[int, int, int, int] | None = None
+        self._video_sensor: tuple[int, int] | None = None
         self._cap: cv2.VideoCapture | None = None
         self._video_path = ""
         self._frame: np.ndarray | None = None  # current BGR frame
@@ -153,6 +159,7 @@ class _CameraPanel(QWidget):
         mask_btns.addWidget(self._solid_check)
         mask_layout.addLayout(mask_btns)
         layout.addWidget(mask_group)
+        self._mask_group = mask_group
 
         if self._still:
             sensor_group = QGroupBox("Camera crop — sensor ROI (fewer pixels sent)")
@@ -178,6 +185,7 @@ class _CameraPanel(QWidget):
         roi_layout.addWidget(self._clear_roi_btn)
         roi_layout.addWidget(self._roi_info, stretch=1)
         layout.addWidget(roi_group)
+        self._roi_group = roi_group
 
         test_row = QHBoxLayout()
         self._test_btn = QPushButton("Test MediaPipe on this frame")
@@ -219,6 +227,11 @@ class _CameraPanel(QWidget):
         self._rebuild_items()
         self._render()
 
+    def set_crop_only(self) -> None:
+        """Show only the camera-crop controls (live crop editor)."""
+        for w in (self._mask_group, self._roi_group, self._test_btn, self._test_label):
+            w.setVisible(False)
+
     def set_image(self, bgr: np.ndarray) -> None:
         """Show a still frame (full-sensor snapshot) for editing."""
         self._frame = bgr
@@ -240,7 +253,12 @@ class _CameraPanel(QWidget):
         self._cap = cap
         self._video_path = path
         n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        self._path_label.setText(Path(path).name)
+        self._video_crop, self._video_sensor = self._crop_for_video(path)
+        name = Path(path).name
+        if self._video_crop is not None:
+            x, y, w, h = self._video_crop
+            name += f"  (camera crop {w}×{h} @ ({x},{y}) — shown on the full sensor)"
+        self._path_label.setText(name)
         self._path_label.setToolTip(path)
         self._slider.blockSignals(True)
         self._slider.setRange(0, max(0, n - 1))
@@ -266,12 +284,37 @@ class _CameraPanel(QWidget):
         self._cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ok, frame = self._cap.read()
         if ok:
+            frame = self._on_sensor_canvas(frame)
             self._frame = frame
             self._pose = None
             self._test_label.setText("")
             h, w = frame.shape[:2]
             self._frame_label.setText(f"Frame {idx}  ({w}×{h})")
         self._update_buttons()
+
+    @staticmethod
+    def _crop_for_video(path: str):
+        """Camera crop + sensor size of a recording (None, None when full frame / unknown)."""
+        from app.capture.sync_log import recording_info_for_video, sensor_roi
+
+        info, side = recording_info_for_video(path)
+        crop = sensor_roi(info, side) if side else None
+        size = (info or {}).get("sensor_size")
+        if crop is None or not size:
+            return None, None
+        return crop, (int(size[0]), int(size[1]))
+
+    def _on_sensor_canvas(self, frame: np.ndarray) -> np.ndarray:
+        """Place a cropped frame at its sensor position on a dark full-sensor canvas."""
+        if self._video_crop is None or self._video_sensor is None:
+            return frame
+        x, y, _w, _h = self._video_crop
+        sw, sh = self._video_sensor
+        canvas = np.full((sh, sw, 3), 25, dtype=np.uint8)
+        fh, fw = frame.shape[:2]
+        fh, fw = min(fh, sh - y), min(fw, sw - x)
+        canvas[y : y + fh, x : x + fw] = frame[:fh, :fw]
+        return canvas
 
     def _on_seek(self, idx: int) -> None:
         self._read_frame(idx)
@@ -418,10 +461,12 @@ class _CameraPanel(QWidget):
 
     @staticmethod
     def _snap_sensor(rect: Rect, width: int, height: int) -> Rect:
-        """Snap to SENSOR_SIZE_STEP / SENSOR_OFFSET_STEP and keep inside the frame."""
+        """Snap to SENSOR_SIZE_STEP / SENSOR_OFFSET_STEP, keep inside the frame, and
+        never below MEDIAPIPE_MIN_PX (MediaPipe's landmark input size)."""
         x, y, w, h = rect
-        w = max(SENSOR_SIZE_STEP, min(width, round(w / SENSOR_SIZE_STEP) * SENSOR_SIZE_STEP))
-        h = max(SENSOR_SIZE_STEP, min(height, round(h / SENSOR_SIZE_STEP) * SENSOR_SIZE_STEP))
+        lo_w, lo_h = min(MEDIAPIPE_MIN_PX, width), min(MEDIAPIPE_MIN_PX, height)
+        w = max(lo_w, min(width, round(w / SENSOR_SIZE_STEP) * SENSOR_SIZE_STEP))
+        h = max(lo_h, min(height, round(h / SENSOR_SIZE_STEP) * SENSOR_SIZE_STEP))
         x = min(max(0, round(x / SENSOR_OFFSET_STEP) * SENSOR_OFFSET_STEP), width - w)
         y = min(max(0, round(y / SENSOR_OFFSET_STEP) * SENSOR_OFFSET_STEP), height - h)
         return (int(x), int(y), int(w), int(h))

@@ -93,6 +93,10 @@ class CalibTab(QWidget):
         """Receive the project's preprocessing settings (masks / MediaPipe ROI)."""
         self._preprocess = settings
 
+    def _serials_dict(self) -> dict | None:
+        left, right = self._video_serials()
+        return {"left": left, "right": right} if left and right else None
+
     def video_paths(self) -> tuple[str, str]:
         """Current (left, right) calibration video paths; empty strings when unset."""
         return self._left_edit.text().strip(), self._right_edit.text().strip()
@@ -178,7 +182,10 @@ class CalibTab(QWidget):
         ctrl_layout.addWidget(lens_group)
 
         # Intrinsics: calibrate, or reuse a saved file and solve extrinsics only
-        self._intrinsics = IntrinsicsSourceWidget(calibration_provider=self._current_output_path)
+        self._intrinsics = IntrinsicsSourceWidget(
+            calibration_provider=self._current_output_path,
+            serial_provider=self._video_serials,
+        )
         self._intrinsics.lens_locked.connect(self._on_lens_locked)
         ctrl_layout.addWidget(self._intrinsics)
 
@@ -384,6 +391,16 @@ class CalibTab(QWidget):
     def _board_cfg(self) -> dict:
         return self._board.board_cfg()
 
+    def _video_serials(self) -> tuple[str | None, str | None]:
+        """Camera serials of the calibration videos (from their _sync.json), if known."""
+        left, right = self.video_paths()
+        if not left or not right:
+            return None, None
+        from app.capture.sync_log import load_recording_info
+
+        info = load_recording_info(left, right) or {}
+        return info.get("serial_left"), info.get("serial_right")
+
     def _current_output_path(self) -> str | None:
         edit = getattr(self, "_out_edit", None)  # created after the intrinsics widget
         return edit.text().strip() if edit is not None else None
@@ -431,6 +448,7 @@ class CalibTab(QWidget):
             masks_left=masks_l,
             masks_right=masks_r,
             intrinsics_path=intrinsics_path,
+            camera_serials=self._serials_dict(),
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished.connect(self._on_finished)

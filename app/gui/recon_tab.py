@@ -576,6 +576,27 @@ class ReconTab(QWidget):
             lm, rm = self._left_meta_cache, self._right_meta_cache
             fps_ok = abs(lm["fps"] - rm["fps"]) / max(lm["fps"], 1) < 0.01
             res_ok = lm["width"] == rm["width"] and lm["height"] == rm["height"]
+            # Camera-cropped recordings: different L/R sizes are expected — show the
+            # crop of the full sensor instead of a misleading "resolution mismatch".
+            from app.capture.sync_log import load_recording_info, sensor_roi
+
+            info = load_recording_info(left, right)
+            crops = {s: sensor_roi(info, s) for s in ("left", "right")}
+            if fps_ok and (crops["left"] or crops["right"]):
+                sens = (info or {}).get("sensor_size") or ["?", "?"]
+                for meta, lbl, crop in (
+                    (lm, self._left_meta_lbl, crops["left"]),
+                    (rm, self._right_meta_lbl, crops["right"]),
+                ):
+                    where = (
+                        f"crop @ ({crop[0]},{crop[1]}) of {sens[0]}×{sens[1]}" if crop else "full"
+                    )
+                    lbl.setStyleSheet("color: #888; font-size: 10px;")
+                    lbl.setText(
+                        f"{meta['width']}×{meta['height']} {where}  {meta['fps']:.1f} fps  "
+                        f"{meta['duration_s']:.1f} s"
+                    )
+                res_ok = True
             if not fps_ok:
                 self._right_meta_lbl.setStyleSheet("color: #e67e22; font-size: 10px;")
                 self._right_meta_lbl.setText(
@@ -883,6 +904,8 @@ class ReconTab(QWidget):
                         )
                     else:
                         self._log_msg("✓  Camera-side crop detected — offsets will be applied.")
+                elif not self._confirm_uncropped_sizes(calib):
+                    ok = False
             except Exception as e:  # sync check is best-effort
                 self._log_msg(f"⚠  Could not check recording sync: {e}")
 
@@ -892,6 +915,39 @@ class ReconTab(QWidget):
         else:
             self._log_msg("✗  Pre-flight failed — fix the errors above before running.")
         return ok
+
+    def _confirm_uncropped_sizes(self, calib: str) -> bool:
+        """Videos smaller than the calibration but no crop info → warn and ask.
+
+        Without the camera-crop offsets the full-sensor calibration is applied to
+        cropped pixel coordinates and the 3D result is wrong (worst at the image
+        edges).  Returns False if the user cancels.
+        """
+        from app.calib.stereo import load_calibration
+
+        cal_w, cal_h = load_calibration(calib)["image_size"]
+        small = [
+            f"{side} {m['width']}×{m['height']}"
+            for side, m in (("left", self._left_meta_cache), ("right", self._right_meta_cache))
+            if m and (m["width"] < cal_w or m["height"] < cal_h)
+        ]
+        if not small:
+            return True
+        self._log_msg(
+            f"<span style='color:#e74c3c'>✗  Videos are smaller than the calibration "
+            f"({', '.join(small)} vs {cal_w}×{cal_h}) and no crop info (_sync.json) was "
+            "found — crop offsets unknown, 3D will be wrong.</span>"
+        )
+        ans = QMessageBox.question(
+            self,
+            "Crop offsets unknown",
+            f"The videos ({', '.join(small)}) are smaller than the calibration "
+            f"({cal_w}×{cal_h}), but no recording info (<i>_sync.json</i>) was found "
+            "next to them, so the camera-crop offsets are unknown.<br><br>"
+            "The 3D reconstruction will be wrong. Continue anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
 
     def _on_run(self) -> None:
         left = self._left_edit.text().strip()
@@ -1036,10 +1092,34 @@ class ReconTab(QWidget):
 
         self._progress_bar.setValue(100)
         self._log_msg(f"\n✓ Done. Output: {result}")
+        self._log_joint_problems(str(result))
         # _load_pose3d() emits pose3d_ready on success, so downstream
         # consumers (Analysis tab) get notified for every successful load —
         # not only when the pipeline runs end-to-end here.
         self._load_pose3d(str(result))
+
+    def _log_joint_problems(self, pose3d_path: str) -> None:
+        """Log joints that were mostly rejected, with the dominant reason."""
+        try:
+            d = np.load(pose3d_path, allow_pickle=True)
+            meta = d["meta"].item() if d["meta"].shape == () else d["meta"][0]
+            from app.recon3d.diagnostics import problem_lines
+
+            lines = problem_lines(meta.get("joint_stats") or [])
+        except Exception:
+            return
+        if not lines:
+            self._log_msg("All joints kept in most frames.")
+            return
+        self._log_msg("⚠  Joints mostly rejected (kept in under 50% of frames):")
+        for line in lines:
+            self._log_msg(f"   {line}")
+        if any("reprojection" in ln for ln in lines):
+            self._log_msg(
+                "   High reprojection error with confident 2D points means geometry: "
+                "calibration quality, camera crop offsets, or a calibration that does not "
+                "match these cameras."
+            )
 
     def _on_error(self, tb: str) -> None:
         self._validate_inputs()

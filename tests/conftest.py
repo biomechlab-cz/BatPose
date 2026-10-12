@@ -62,4 +62,7 @@ def _isolated_board_settings(tmp_path, monkeypatch):
     ini = str(tmp_path / "board_settings.ini")
     monkeypatch.setattr(board_widget, "app_settings", lambda: QSettings(ini, QSettings.IniFormat))
     monkeypatch.setattr(board_library, "default_library_dir", lambda: tmp_path / "boards")
+    from app.calib import intrinsics
+
+    monkeypatch.setattr(intrinsics, "default_library_dir", lambda: tmp_path / "intrinsics")
     yield

@@ -83,17 +83,6 @@ def test_live_pose_masks_shift_into_cropped_frame(tab):
     assert cfg.masks == ((10, 50, 50, 50),)
 
 
-def test_preview_dims_masks_in_cropped_coordinates(tab):
-    tab.set_preprocess(
-        PreprocessSettings(left=CameraPreprocess(sensor_roi=CROP, masks=((0, 300, 20, 10),)))
-    )
-    tab._last_frame = SimpleNamespace(roi_offset_left=(0, 300), roi_offset_right=(0, 0))
-    img = np.full((600, 1920, 3), 200, np.uint8)
-    left, right = tab._dim_masked(img, img)
-    assert left[5, 5, 0] < 100 and left[50, 50, 0] == 200
-    assert img[5, 5, 0] == 200  # original untouched (masks are detection-only)
-
-
 def test_dialog_same_height_mirrors_rows(qtbot):
     frame = np.zeros((1200, 1920, 3), np.uint8)
     dlg = FrameSetupDialog(PreprocessSettings(), frame, frame, hardware_sync=True)
@@ -115,7 +104,8 @@ def test_edit_flow_snapshots_full_frame_then_applies(tab, qtbot, monkeypatch):
     seen: dict = {}
 
     class _FakeDialog:
-        def __init__(self, settings, fl, fr, hardware_sync=False, parent=None):
+        def __init__(self, settings, fl, fr, hardware_sync=False, crop_only=False, parent=None):
+            seen["crop_only"] = crop_only
             seen["shape"] = fl.shape
 
         def exec(self):
@@ -131,7 +121,10 @@ def test_edit_flow_snapshots_full_frame_then_applies(tab, qtbot, monkeypatch):
     tab._on_edit_frame_setup()
     assert "setup" in tab._bypass_reasons and tab._restarts[-1] == (None, None)
     full = np.zeros((1200, 1920, 3), np.uint8)
+    # Run the deferred open immediately: spinning the Qt event loop here can hit a
+    # pre-existing crash from widgets left over by earlier UI test files.
+    monkeypatch.setattr("app.gui.capture_tab.QTimer.singleShot", lambda _ms, fn: fn())
     tab._maybe_open_frame_setup(SimpleNamespace(frame_left=full, frame_right=full))
-    qtbot.waitUntil(lambda: bool(edited))
     assert seen["shape"] == (1200, 1920, 3)  # editor got a full-sensor snapshot
+    assert seen["crop_only"]  # live tab edits the camera crop only
     assert edited[0] is new and "setup" not in tab._bypass_reasons

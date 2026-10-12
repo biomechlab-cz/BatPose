@@ -168,7 +168,9 @@ def test_cropped_recording_poses_come_back_in_full_sensor_pixels(tmp_path, monke
     assert info["sensor_roi_left"] == [16, 60, 256, 120] and info["sensor_size"] == [320, 240]
 
     out_l, out_r = str(tmp_path / "p_left.npz"), str(tmp_path / "p_right.npz")
-    pw = Pose2DWorker(left, right, out_l, out_r)
+    # Mixed separators, as the recon tab produced them (dialog "/" + auto sibling "\\").
+    # This combination used to hide _sync.json and silently drop the crop offsets.
+    pw = Pose2DWorker(left.replace("\\", "/"), right.replace("/", "\\"), out_l, out_r)
     monkeypatch.setattr(pw, "_make_backend", _ConstBackend)
     pw._run()
     kps_l, _, meta_l = load_pose2d(out_l)
