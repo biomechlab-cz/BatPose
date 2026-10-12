@@ -45,3 +45,32 @@ def mask_invalid(conf: np.ndarray, invalid: np.ndarray) -> np.ndarray:
     if idx.size:
         conf[idx] = 0.0
     return conf
+
+
+def recording_info_path(video_left: str, video_right: str) -> str:
+    """'<prefix>_sync.json' for a '<prefix>_left.avi' / '<prefix>_right.avi' pair."""
+    base = os.path.commonprefix([video_left, video_right]).rstrip("_")
+    return f"{base}_sync.json"
+
+
+def load_recording_info(video_left: str, video_right: str) -> dict | None:
+    """The recording's ``<prefix>_sync.json`` summary, or None if absent / unreadable."""
+    import json
+
+    path = recording_info_path(video_left, video_right)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def sensor_roi(info: dict | None, side: str) -> tuple[int, int, int, int] | None:
+    """The camera-side crop ``(x, y, w, h)`` a recording was made with, or None."""
+    roi = (info or {}).get(f"sensor_roi_{side}")
+    if not roi or len(roi) != 4:
+        return None
+    return tuple(int(v) for v in roi)

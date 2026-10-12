@@ -99,6 +99,8 @@ class MainWindow(QMainWindow):
         # Preprocessing settings → every consumer (calibration masks, pose2d, live pose)
         for tab in (self._calib_tab, self._recon_tab, self._capture_tab):
             self._preprocess_tab.settings_changed.connect(tab.set_preprocess)
+        # Live frame-setup dialog edits the same per-project settings.
+        self._capture_tab.preprocess_edited.connect(self._preprocess_tab.apply_settings)
         self._preprocess_tab.set_video_providers(
             recon=self._recon_tab.video_paths, calib=self._calib_tab.video_paths
         )

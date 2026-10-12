@@ -869,6 +869,20 @@ class ReconTab(QWidget):
                         rep.get("invalid_left") or rep.get("invalid_right")
                     ):
                         self._log_msg("   Missing-camera frames will be ignored for 3D.")
+                from app.capture.sync_log import load_recording_info, sensor_roi
+
+                info = load_recording_info(left, right)
+                if info and (sensor_roi(info, "left") or sensor_roi(info, "right")):
+                    size = tuple(info.get("sensor_size") or ())
+                    cal_size = tuple(load_calibration(calib)["image_size"])
+                    if size and size != cal_size:
+                        self._log_msg(
+                            f"⚠  Recording sensor is {size[0]}×{size[1]} but the calibration "
+                            f"is {cal_size[0]}×{cal_size[1]} — use a full-frame calibration "
+                            "of these cameras."
+                        )
+                    else:
+                        self._log_msg("✓  Camera-side crop detected — offsets will be applied.")
             except Exception as e:  # sync check is best-effort
                 self._log_msg(f"⚠  Could not check recording sync: {e}")
 

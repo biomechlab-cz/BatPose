@@ -225,6 +225,61 @@ def _set_newest_only_buffer(cam, label: str = "?") -> None:
 STREAM_BUFFER_COUNT = 60
 
 
+def _snap(value: int, node) -> int:
+    """Snap *value* down to the node's increment grid and clamp to [min, max]."""
+    lo, hi, inc = int(node.GetMin()), int(node.GetMax()), max(1, int(node.GetInc()))
+    value = max(lo, min(int(value), hi))
+    return lo + ((value - lo) // inc) * inc
+
+
+def _apply_sensor_roi(
+    cam, roi: tuple[int, int, int, int] | None, label: str = "?"
+) -> tuple[tuple[int, int, int, int], tuple[int, int]]:
+    """Crop the sensor readout to *roi* = (x, y, w, h) in full-sensor pixels.
+
+    Returns ``(applied_roi, (sensor_w, sensor_h))``.  The applied ROI is snapped to
+    the camera's increments (often 4–16 px), so it can differ slightly from the
+    request; callers must use the returned value.  ``roi=None`` (or any failure)
+    leaves the full sensor.  Size is set before the offsets: an offset is only
+    valid for the current size.
+    """
+    try:
+        max_w, max_h = int(cam.WidthMax.GetValue()), int(cam.HeightMax.GetValue())
+    except Exception as exc:
+        _log.warning("roi[%s]: sensor size unavailable (%s) — no ROI", label, exc)
+        return (0, 0, 0, 0), (0, 0)
+    full = (0, 0, max_w, max_h)
+    if roi is None:
+        return full, (max_w, max_h)
+    x, y, w, h = (int(v) for v in roi)
+    try:
+        cam.OffsetX.SetValue(0)
+        cam.OffsetY.SetValue(0)
+        w_s = _snap(min(w, max_w), cam.Width)
+        h_s = _snap(min(h, max_h), cam.Height)
+        cam.Width.SetValue(w_s)
+        cam.Height.SetValue(h_s)
+        x_s = _snap(min(max(0, x), max_w - w_s), cam.OffsetX)
+        y_s = _snap(min(max(0, y), max_h - h_s), cam.OffsetY)
+        cam.OffsetX.SetValue(x_s)
+        cam.OffsetY.SetValue(y_s)
+    except Exception as exc:
+        _log.warning("roi[%s]: could not apply %s (%s) — using full sensor", label, roi, exc)
+        try:
+            cam.OffsetX.SetValue(0)
+            cam.OffsetY.SetValue(0)
+            cam.Width.SetValue(max_w)
+            cam.Height.SetValue(max_h)
+        except Exception:
+            pass
+        return full, (max_w, max_h)
+    applied = (x_s, y_s, w_s, h_s)
+    _log.info(
+        "roi[%s]: requested %s → applied %s (sensor %dx%d)", label, roi, applied, max_w, max_h
+    )
+    return applied, (max_w, max_h)
+
+
 def _set_stream_buffer(
     cam, mode: str = "OldestFirst", count: int = STREAM_BUFFER_COUNT, label: str = "?"
 ) -> str | None:
@@ -516,6 +571,8 @@ class FlirCapture(BaseCapture):
         sync: bool = False,
         primary: str = "left",
         buffer_mode: str = "OldestFirst",
+        sensor_roi_left: tuple[int, int, int, int] | None = None,
+        sensor_roi_right: tuple[int, int, int, int] | None = None,
     ):
         import PySpin  # noqa: F401 — raises ImportError if SDK not installed
 
@@ -550,7 +607,18 @@ class FlirCapture(BaseCapture):
         self._ready: deque = deque()
         self._max_latency_ms = 0.0
         self._last_latency_warn_ns = 0
-        self._frame_shape: tuple | None = None
+        # Last image shape per camera — placeholders must match their own camera's
+        # size (crops may differ between the cameras).
+        self._frame_shapes: dict[str, tuple | None] = {"left": None, "right": None}
+        # Camera-side crop (full-sensor coords).  The *applied* ROI (snapped to the
+        # camera's increments) is what downstream code must use for offsets.
+        self._requested_roi = {"left": sensor_roi_left, "right": sensor_roi_right}
+        self.sensor_roi: dict[str, tuple[int, int, int, int] | None] = {
+            "left": None,
+            "right": None,
+        }
+        self.sensor_size: tuple[int, int] | None = None
+        self.max_fps: float | None = None
 
     def start(self) -> None:
         import PySpin
@@ -683,7 +751,8 @@ class FlirCapture(BaseCapture):
     # ------------------------------------------------------------------
 
     def _configure_streams(self) -> None:
-        """Buffer mode + chunk data for both cameras (before BeginAcquisition)."""
+        """Sensor ROI, buffer mode and chunk data for both cameras (before acquisition)."""
+        self._apply_sensor_rois()
         modes = []
         for side, cam in (("left", self._cam_left), ("right", self._cam_right)):
             modes.append(_set_stream_buffer(cam, self._buffer_mode, label=side))
@@ -691,6 +760,38 @@ class FlirCapture(BaseCapture):
         self._buffer_mode_set = modes[0] if modes[0] == modes[1] else None
         if self._buffer_mode == "OldestFirst" and self._buffer_mode_set != "OldestFirst":
             _log.warning("buffer: OldestFirst unavailable (%s) — frames may be dropped", modes)
+
+    def _apply_sensor_rois(self) -> None:
+        """Apply the requested sensor ROIs, then re-apply the frame rate.
+
+        The configure functions set AcquisitionFrameRate while the camera was still
+        at full sensor (where the requested rate may exceed the maximum and get
+        clamped).  A smaller ROI raises the maximum, so the rate is set again.
+        """
+        max_rates = []
+        for side, cam in (("left", self._cam_left), ("right", self._cam_right)):
+            applied, size = _apply_sensor_roi(cam, self._requested_roi[side], label=side)
+            self.sensor_roi[side] = applied
+            if size != (0, 0):
+                self.sensor_size = size
+            try:
+                if cam.AcquisitionFrameRateEnable.GetValue():
+                    max_rate = float(cam.AcquisitionFrameRate.GetMax())
+                    max_rates.append(max_rate)
+                    cam.AcquisitionFrameRate.SetValue(min(float(self._fps_val), max_rate))
+            except Exception as exc:
+                _log.debug("roi[%s]: frame rate re-apply failed (%s)", side, exc)
+        self.max_fps = min(max_rates) if max_rates else None
+        if self.max_fps is not None and self.max_fps < self._fps_val:
+            _log.warning(
+                "roi: requested %.1f fps exceeds the camera maximum %.1f fps",
+                self._fps_val,
+                self.max_fps,
+            )
+
+    def _roi_offset(self, side: str) -> tuple[int, int]:
+        roi = self.sensor_roi.get(side)
+        return (int(roi[0]), int(roi[1])) if roi else (0, 0)
 
     def _latch_clocks(self) -> bool:
         offsets = {
@@ -746,22 +847,24 @@ class FlirCapture(BaseCapture):
         if latency_ms > 1000 and now - self._last_latency_warn_ns > 5e9:
             self._last_latency_warn_ns = now
             _log.warning("buffer[%s]: host is %.0f ms behind the camera", side, latency_ms)
-        self._frame_shape = arr.shape
+        self._frame_shapes[side] = arr.shape
         self._pairer.push(side, TaggedFrame(arr, t_ns, frame_id=frame_id, t_cam_ns=ts_cam))
 
     def _to_capture_frame(self, slot) -> CaptureFrame:
         left, right = slot.left, slot.right
-        ref = left.image if left is not None else right.image if right is not None else None
-        if ref is None:  # slot lost on both cameras: match the real (full-sensor) size
-            ref = np.zeros(self._frame_shape or (self._height, self._width, 3), dtype=np.uint8)
-        black = None
-        if left is None or right is None:
-            black = np.zeros_like(ref)
-            self._dropped += (left is None) + (right is None)
+        blank = {}
+        for side, tf in (("left", left), ("right", right)):
+            if tf is None:
+                shape = (
+                    self._frame_shapes[side]
+                    or self._frame_shapes["left" if side == "right" else "right"]
+                )
+                blank[side] = np.zeros(shape or (self._height, self._width, 3), dtype=np.uint8)
+                self._dropped += 1
         self._frame_idx = slot.index + 1
         return CaptureFrame(
-            frame_left=left.image if left is not None else black,
-            frame_right=right.image if right is not None else black,
+            frame_left=left.image if left is not None else blank["left"],
+            frame_right=right.image if right is not None else blank["right"],
             timestamp=slot.index / self._fps_val,
             frame_index=slot.index,
             hw_timestamp_left_ns=left.t_cam_ns if left is not None else None,
@@ -774,6 +877,8 @@ class FlirCapture(BaseCapture):
             valid_left=left is not None,
             valid_right=right is not None,
             clock_alignment=self._clock_alignment,
+            roi_offset_left=self._roi_offset("left"),
+            roi_offset_right=self._roi_offset("right"),
         )
 
     def sync_info(self) -> dict:
@@ -790,6 +895,12 @@ class FlirCapture(BaseCapture):
             "empty_slots": p.empty_slots if p else 0,
             "skipped_slots": p.skipped_slots if p else 0,
             "max_host_latency_ms": round(self._max_latency_ms, 1),
+            "sensor_size": list(self.sensor_size) if self.sensor_size else None,
+            "sensor_roi_left": list(self.sensor_roi["left"]) if self.sensor_roi["left"] else None,
+            "sensor_roi_right": (
+                list(self.sensor_roi["right"]) if self.sensor_roi["right"] else None
+            ),
+            "max_fps": self.max_fps,
         }
 
     def _warmup_white_balance(self, warmup_frames: int = 30) -> None:

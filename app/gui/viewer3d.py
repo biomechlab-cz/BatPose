@@ -11,6 +11,47 @@ import numpy as np
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
+#: Floor grid line spacing (m) and the smallest grid drawn.
+GRID_SPACING_M = 0.5
+GRID_MIN_SIZE_M = 4.0
+#: Frames with a detected person before the live view re-aims at the subject.
+LIVE_REFIT_FRAMES = 15
+
+
+def robust_extent(points: np.ndarray, lo_pct: float = 2.0, hi_pct: float = 98.0):
+    """(low, high) corners of *points* [N, 3], ignoring the outer percentiles.
+
+    A few wild triangulations must not drag the framing or the grid off the
+    subject, so the extremes are trimmed.
+    """
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    return np.percentile(pts, lo_pct, axis=0), np.percentile(pts, hi_pct, axis=0)
+
+
+def floor_grid_extent(
+    points: np.ndarray, pad: float = GRID_SPACING_M, min_size: float = GRID_MIN_SIZE_M
+) -> tuple[float, float, float]:
+    """Square floor grid ``(centre_x, centre_y, size)`` covering the origin and the data.
+
+    The grid is purely a visual reference — it never limits what is drawn — but a
+    fixed grid around the origin looks like a bounding box the subject stands
+    outside of when they are a few metres from the origin.
+    """
+    lo, hi = robust_extent(points)
+    lo_xy = np.minimum(lo[:2], 0.0) - pad  # always include the origin
+    hi_xy = np.maximum(hi[:2], 0.0) + pad
+    size = max(min_size, float(np.ceil((hi_xy - lo_xy).max())))
+    centre = np.round((lo_xy + hi_xy) / 2 / GRID_SPACING_M) * GRID_SPACING_M
+    return float(centre[0]), float(centre[1]), size
+
+
+def robust_fit(points: np.ndarray) -> tuple[np.ndarray, float]:
+    """Camera target (centre of the trimmed extent) and a comfortable orbit distance."""
+    lo, hi = robust_extent(points)
+    span = float(np.linalg.norm(hi - lo))
+    return (lo + hi) / 2, max(2.0, span * 1.5)
+
+
 # COCO-17 edge list (from docs/skeleton_mapping.md §5)
 COCO17_EDGES = [
     (0, 1),
@@ -87,6 +128,10 @@ class SkeletonViewer3D(QWidget):
         # Live-tracking helpers — set by setup_live_view().
         self._live_mode: bool = False
         self._live_floor_item = None  # second GLGridItem at the floor plane
+        self._live_world = False
+        self._live_points: list[np.ndarray] = []  # detected joints until the one-time refit
+        self._live_refitted = False
+        self._grid = None
         # Click-vs-drag discrimination for the *clicked* signal.
         self._press_pos = None
 
@@ -125,10 +170,11 @@ class SkeletonViewer3D(QWidget):
 
         # Grid
         grid = gl.GLGridItem()
-        grid.setSize(x=4, y=4, z=1)
-        grid.setSpacing(x=0.5, y=0.5, z=0.5)
+        grid.setSize(x=GRID_MIN_SIZE_M, y=GRID_MIN_SIZE_M, z=1)
+        grid.setSpacing(x=GRID_SPACING_M, y=GRID_SPACING_M, z=GRID_SPACING_M)
         grid.setColor((80, 80, 80, 100))
         self._glview.addItem(grid)
+        self._grid = grid  # resized / re-centred to cover the data (_place_grid)
 
         # Axes helper (RGB = XYZ); 0.6 m arms so the origin triad reads clearly
         # against a person-scale skeleton.
@@ -221,7 +267,28 @@ class SkeletonViewer3D(QWidget):
         self._current_frame = 0
         self._rebuild_items()
         self.show_frame(0)
+        pts = self._valid_points()
+        if pts is not None:
+            self._place_grid(self._grid, pts)
         self._fit_camera_to_data()
+
+    def _valid_points(self) -> np.ndarray | None:
+        """All joints with confidence > 0.1 (viewer coordinates), or None."""
+        if self._joints3d is None or self._conf3d is None:
+            return None
+        mask = self._conf3d.reshape(-1) > 0.1
+        pts = self._joints3d.reshape(-1, 3)[mask]
+        return pts if len(pts) else None
+
+    @staticmethod
+    def _place_grid(grid, points: np.ndarray, z: float = 0.0) -> None:
+        """Resize and re-centre a floor grid so it covers the origin and *points*."""
+        if grid is None:
+            return
+        cx, cy, size = floor_grid_extent(points)
+        grid.setSize(x=size, y=size, z=1)
+        grid.resetTransform()
+        grid.translate(cx, cy, z)
 
     def _set_origin_note(self, world: bool) -> None:
         """Update the legend's origin description when the frame kind changes."""
@@ -309,6 +376,40 @@ class SkeletonViewer3D(QWidget):
             self._conf3d = conf
             self._T = 1
         self.show_frame(0)
+        self._maybe_refit_live()
+
+    def _maybe_refit_live(self) -> None:
+        """Once a person has been seen for a while, aim the live view at them.
+
+        The live view starts aimed at where a subject is *expected* (the origin
+        in world mode); a subject standing a few metres away would otherwise sit
+        at the edge of the view.  This re-aims once (no continuous camera motion
+        while the user orbits) and, in world mode, grows the floor grid to cover
+        both the origin and the subject.
+        """
+        if not self._live_mode or self._live_refitted or self._gl is None:
+            return
+        pts = self._valid_points()
+        if pts is None:
+            return
+        self._live_points.append(pts)
+        if len(self._live_points) < LIVE_REFIT_FRAMES:
+            return
+        self._live_refitted = True
+        allpts = np.concatenate(self._live_points)
+        self._live_points = []
+        if self._live_world:
+            self._place_grid(self._live_floor_item, allpts)
+        center, distance = robust_fit(allpts)
+        try:
+            from pyqtgraph import Vector  # noqa: PLC0415
+
+            self._glview.setCameraPosition(
+                pos=Vector(float(center[0]), float(center[1]), float(center[2])),
+                distance=max(distance, 3.0),
+            )
+        except Exception:
+            pass
 
     def setup_live_view(
         self,
@@ -342,6 +443,9 @@ class SkeletonViewer3D(QWidget):
             world_frame:   True when live frames are in the floor world frame.
         """
         self._live_mode = True
+        self._live_world = world_frame
+        self._live_points = []
+        self._live_refitted = False
         if self._gl is None:
             return
         gl = self._gl
@@ -416,16 +520,12 @@ class SkeletonViewer3D(QWidget):
         comfortable distance.  Falls back gracefully if pyqtgraph or
         the data are unavailable.
         """
-        if self._gl is None or self._joints3d is None or self._conf3d is None:
+        if self._gl is None:
             return
-        # Flatten over time and persons; select detected joints only.
-        mask = self._conf3d.reshape(-1) > 0.1
-        pts = self._joints3d.reshape(-1, 3)[mask]
-        if len(pts) == 0:
+        pts = self._valid_points()
+        if pts is None:
             return
-        center = pts.mean(axis=0).astype(float)
-        span = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
-        distance = max(2.0, span * 1.5)
+        center, distance = robust_fit(pts)
         try:
             from pyqtgraph import Vector  # noqa: PLC0415
 

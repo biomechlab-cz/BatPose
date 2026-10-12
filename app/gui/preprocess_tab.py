@@ -12,6 +12,7 @@ via :attr:`PreprocessTab.settings_changed`.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -46,6 +47,11 @@ from .workers import _BaseWorker
 _MASK_PEN = pg.mkPen((255, 200, 0), width=2)
 _MASK_SELECTED_PEN = pg.mkPen((255, 80, 80), width=3)
 _ROI_PEN = pg.mkPen((0, 230, 120), width=3)
+_SENSOR_PEN = pg.mkPen((80, 160, 255), width=3, style=Qt.PenStyle.DashLine)
+_OUTSIDE_SENSOR_DIM = 0.35  # brightness kept outside the sensor ROI in the preview
+#: Sensor-ROI size / offset snapping in the editor (the camera snaps exactly anyway).
+SENSOR_SIZE_STEP = 16
+SENSOR_OFFSET_STEP = 8
 _MASK_DIM = 0.3  # brightness kept inside a mask in the (non-solid) preview
 
 VideoProvider = Callable[[], tuple[str, str]]
@@ -75,9 +81,13 @@ class _CameraPanel(QWidget):
 
     changed = Signal()
 
-    def __init__(self, side: str, parent: QWidget | None = None):
+    def __init__(self, side: str, parent: QWidget | None = None, still: bool = False):
+        """*still*: edit a single snapshot (live setup dialog) instead of a video —
+        hides the video controls and adds the camera-side **sensor ROI**."""
         super().__init__(parent)
         self.side = side
+        self._still = still
+        self._sensor_item: pg.RectROI | None = None
         self._cap: cv2.VideoCapture | None = None
         self._video_path = ""
         self._frame: np.ndarray | None = None  # current BGR frame
@@ -144,6 +154,19 @@ class _CameraPanel(QWidget):
         mask_layout.addLayout(mask_btns)
         layout.addWidget(mask_group)
 
+        if self._still:
+            sensor_group = QGroupBox("Camera crop — sensor ROI (fewer pixels sent)")
+            sensor_layout = QHBoxLayout(sensor_group)
+            self._set_sensor_btn = QPushButton("Set crop")
+            self._set_sensor_btn.clicked.connect(self._on_set_sensor_roi)
+            self._clear_sensor_btn = QPushButton("Clear crop")
+            self._clear_sensor_btn.clicked.connect(self._on_clear_sensor_roi)
+            self._sensor_info = QLabel("Full sensor")
+            sensor_layout.addWidget(self._set_sensor_btn)
+            sensor_layout.addWidget(self._clear_sensor_btn)
+            sensor_layout.addWidget(self._sensor_info, stretch=1)
+            layout.addWidget(sensor_group)
+
         roi_group = QGroupBox("MediaPipe ROI (square)")
         roi_layout = QHBoxLayout(roi_group)
         self._set_roi_btn = QPushButton("Set ROI")
@@ -164,6 +187,9 @@ class _CameraPanel(QWidget):
         test_row.addWidget(self._test_label, stretch=1)
         layout.addLayout(test_row)
 
+        if self._still:  # a snapshot: no video file / timeline
+            for w in (self._load_btn, self._path_label, self._slider, self._frame_label):
+                w.setVisible(False)
         self._update_buttons()
 
     def _update_buttons(self) -> None:
@@ -173,6 +199,9 @@ class _CameraPanel(QWidget):
         self._set_roi_btn.setEnabled(has_frame and self._config.roi is None)
         self._clear_roi_btn.setEnabled(self._config.roi is not None)
         self._test_btn.setEnabled(has_frame and self._test_worker is None)
+        if self._still:
+            self._set_sensor_btn.setEnabled(has_frame and self._config.sensor_roi is None)
+            self._clear_sensor_btn.setEnabled(self._config.sensor_roi is not None)
 
     # ── Public API ───────────────────────────────────────────────────
 
@@ -189,6 +218,17 @@ class _CameraPanel(QWidget):
         self._config = config
         self._rebuild_items()
         self._render()
+
+    def set_image(self, bgr: np.ndarray) -> None:
+        """Show a still frame (full-sensor snapshot) for editing."""
+        self._frame = bgr
+        self._pose = None
+        h, w = bgr.shape[:2]
+        self._frame_label.setText(f"{w}×{h}")
+        self._rebuild_items()
+        self._render()
+        self._view.autoRange()
+        self._update_buttons()
 
     def load_video(self, path: str) -> bool:
         cap = cv2.VideoCapture(path)
@@ -268,6 +308,11 @@ class _CameraPanel(QWidget):
                 continue
             region = rgb[y0:y1, x0:x1]
             region[...] = 0 if solid else (region * _MASK_DIM).astype(np.uint8)
+        if self._still and self._config.sensor_roi is not None:
+            x, y, w_s, h_s = self._config.sensor_roi
+            keep = rgb[y : y + h_s, x : x + w_s].copy()
+            rgb[...] = (rgb * _OUTSIDE_SENSOR_DIM).astype(np.uint8)
+            rgb[y : y + h_s, x : x + w_s] = keep
         if self._pose is not None:
             self._draw_pose(rgb, *self._pose)
         self._image.setImage(rgb, autoLevels=False, levels=(0, 255))
@@ -304,6 +349,9 @@ class _CameraPanel(QWidget):
             if self._roi_label is not None:
                 self._view.removeItem(self._roi_label)
                 self._roi_label = None
+            if self._sensor_item is not None:
+                self._view.removeItem(self._sensor_item)
+                self._sensor_item = None
 
             bounds = self._bounds()
             if bounds is not None:
@@ -311,6 +359,8 @@ class _CameraPanel(QWidget):
                     self._add_mask_item(rect, bounds)
                 if self._config.roi is not None:
                     self._add_roi_item(self._config.roi, bounds)
+                if self._still and self._config.sensor_roi is not None:
+                    self._add_sensor_item(self._config.sensor_roi, bounds)
             self._refresh_mask_list()
             self._refresh_roi_info()
         finally:
@@ -358,6 +408,62 @@ class _CameraPanel(QWidget):
         self._roi_label.setPos(x, y)
         self._view.addItem(self._roi_label)
 
+    def _add_sensor_item(self, rect: Rect, bounds: QRectF) -> None:
+        x, y, w, h = rect
+        item = pg.RectROI([x, y], [w, h], pen=_SENSOR_PEN, maxBounds=bounds, rotatable=False)
+        item.addScaleHandle([0, 0], [1, 1])
+        item.sigRegionChangeFinished.connect(self._on_sensor_roi_changed)
+        self._view.addItem(item)
+        self._sensor_item = item
+
+    @staticmethod
+    def _snap_sensor(rect: Rect, width: int, height: int) -> Rect:
+        """Snap to SENSOR_SIZE_STEP / SENSOR_OFFSET_STEP and keep inside the frame."""
+        x, y, w, h = rect
+        w = max(SENSOR_SIZE_STEP, min(width, round(w / SENSOR_SIZE_STEP) * SENSOR_SIZE_STEP))
+        h = max(SENSOR_SIZE_STEP, min(height, round(h / SENSOR_SIZE_STEP) * SENSOR_SIZE_STEP))
+        x = min(max(0, round(x / SENSOR_OFFSET_STEP) * SENSOR_OFFSET_STEP), width - w)
+        y = min(max(0, round(y / SENSOR_OFFSET_STEP) * SENSOR_OFFSET_STEP), height - h)
+        return (int(x), int(y), int(w), int(h))
+
+    def _on_sensor_roi_changed(self, *_args) -> None:
+        if self._syncing or self._sensor_item is None:
+            return
+        size = self._frame_size()
+        if size is None:
+            return
+        snapped = self._snap_sensor(self._item_rect(self._sensor_item), *size)
+        self._syncing = True
+        try:
+            self._sensor_item.setPos(snapped[:2], update=False, finish=False)
+            self._sensor_item.setSize(snapped[2:], update=True, finish=False)
+        finally:
+            self._syncing = False
+        self.set_sensor_roi(snapped, emit=True)
+
+    def set_sensor_roi(self, rect: Rect | None, emit: bool = False) -> None:
+        """Set the camera crop (``None`` = full sensor); rebuilds the items if needed."""
+        self._config = replace(self._config, sensor_roi=rect)
+        if self._sensor_item is None and rect is not None or rect is None:
+            self._rebuild_items()
+        if emit:
+            self._after_user_edit()
+        else:
+            self._refresh_roi_info()
+            self._update_buttons()
+            self._render()
+
+    def _on_set_sensor_roi(self) -> None:
+        size = self._frame_size()
+        if size is None:
+            return
+        w, h = size
+        # Default: full width, middle half of the rows (rows set the frame rate).
+        self.set_sensor_roi(self._snap_sensor((0, h // 4, w, h // 2), w, h), emit=True)
+
+    def _on_clear_sensor_roi(self) -> None:
+        self.set_sensor_roi(None, emit=True)
+
     @staticmethod
     def _item_rect(roi: pg.ROI) -> Rect:
         pos, size = roi.pos(), roi.size()
@@ -374,7 +480,7 @@ class _CameraPanel(QWidget):
         masks = tuple(
             r for r in (self._item_rect(m) for m in self._mask_rois) if r[2] > 0 and r[3] > 0
         )
-        self._config = CameraPreprocess(masks=masks, roi=self._config.roi)
+        self._config = replace(self._config, masks=masks)
         self._after_user_edit()
 
     def _on_roi_changed(self, *_args) -> None:
@@ -395,7 +501,7 @@ class _CameraPanel(QWidget):
                 self._syncing = False
         if self._roi_label is not None:
             self._roi_label.setPos(fitted[0], fitted[1])
-        self._config = CameraPreprocess(masks=self._config.masks, roi=fitted)
+        self._config = replace(self._config, roi=fitted)
         self._after_user_edit()
 
     def _after_user_edit(self) -> None:
@@ -419,6 +525,13 @@ class _CameraPanel(QWidget):
         self._highlight_mask(self._mask_list.currentRow())
 
     def _refresh_roi_info(self) -> None:
+        if self._still:
+            sroi = self._config.sensor_roi
+            self._sensor_info.setText(
+                "Full sensor"
+                if sroi is None
+                else f"{sroi[2]}×{sroi[3]} px at ({sroi[0]}, {sroi[1]})"
+            )
         roi = self._config.roi
         if roi is None:
             self._roi_info.setText("No ROI — MediaPipe sees the full frame")
@@ -442,7 +555,7 @@ class _CameraPanel(QWidget):
             return
         w, h = size
         rect = (w // 3, h // 3, max(1, w // 4), max(1, h // 4))
-        self._config = CameraPreprocess(masks=(*self._config.masks, rect), roi=self._config.roi)
+        self._config = replace(self._config, masks=(*self._config.masks, rect))
         self._rebuild_items()
         self._mask_list.setCurrentRow(len(self._config.masks) - 1)
         self._after_user_edit()
@@ -452,7 +565,7 @@ class _CameraPanel(QWidget):
         if not 0 <= row < len(self._config.masks):
             return
         masks = tuple(m for i, m in enumerate(self._config.masks) if i != row)
-        self._config = CameraPreprocess(masks=masks, roi=self._config.roi)
+        self._config = replace(self._config, masks=masks)
         self._rebuild_items()
         self._after_user_edit()
 
@@ -464,12 +577,12 @@ class _CameraPanel(QWidget):
         side = min(w, h)
         if self._config.roi is None:
             roi = fit_square_roi(((w - side) // 2, (h - side) // 2, side, side), w, h)
-            self._config = CameraPreprocess(masks=self._config.masks, roi=roi)
+            self._config = replace(self._config, roi=roi)
             self._rebuild_items()
             self._after_user_edit()
 
     def _on_clear_roi(self) -> None:
-        self._config = CameraPreprocess(masks=self._config.masks, roi=None)
+        self._config = replace(self._config, roi=None)
         self._rebuild_items()
         self._after_user_edit()
 
@@ -593,6 +706,11 @@ class PreprocessTab(QWidget):
             self._status.setText(f"Ignored invalid preprocess.json: {exc}")
         self._apply_settings(settings)
         self.settings_changed.emit(settings)
+
+    def apply_settings(self, settings: PreprocessSettings) -> None:
+        """Replace the settings (e.g. from the live frame-setup dialog), save and emit."""
+        self._apply_settings(settings)
+        self._on_changed()
 
     # ── Internals ────────────────────────────────────────────────────
 

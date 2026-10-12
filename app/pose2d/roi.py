@@ -9,7 +9,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from app.capture.preprocess import CameraPreprocess, apply_masks, fit_square_roi
+from app.capture.preprocess import (
+    CameraPreprocess,
+    apply_masks,
+    fit_square_roi,
+    to_full_sensor,
+)
 
 from .base import PoseBackend
 
@@ -44,11 +49,8 @@ class ROIBackend(PoseBackend):
         crop = np.ascontiguousarray(frame[y : y + side, x : x + side])
         kps, conf = self._inner.detect(crop)
 
-        kps = np.array(kps, dtype=np.float32, copy=True)
         # Shift only detected joints; zero-padded persons / rejected joints stay at 0.
-        valid = np.asarray(conf) > 0
-        kps[valid] += np.array([x, y], dtype=np.float32)
-        return kps, conf
+        return to_full_sensor(kps, conf, (x, y)), conf
 
     def set_fps(self, fps: float) -> None:
         self._inner.set_fps(fps)

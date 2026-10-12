@@ -41,6 +41,11 @@ class CaptureFrame:
     valid_right: bool = True
     # How t_*_ns were put on one clock: "latch", "first_pair", "simulated" or "none".
     clock_alignment: str = "none"
+    # Sensor-ROI origin of each image in full-sensor pixels: image pixel (0, 0) is
+    # sensor pixel roi_offset_*.  Add it to image coordinates before using the
+    # (full-sensor) calibration.  (0, 0) when the full sensor is captured.
+    roi_offset_left: tuple[int, int] = (0, 0)
+    roi_offset_right: tuple[int, int] = (0, 0)
 
     @property
     def hw_delta_us(self) -> float | None:

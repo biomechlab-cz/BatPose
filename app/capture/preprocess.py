@@ -10,6 +10,12 @@ triangulation keep working in the original pixel grid:
 
 The ROI must be square: MediaPipe's detector and landmark models take square
 inputs and letterbox anything else, wasting input resolution on padding.
+
+A **sensor ROI** is different: it is a camera-side crop (any rectangle) that cuts
+USB bandwidth and raises the maximum frame rate.  Frames captured with it are
+smaller, so their pixel (0, 0) is the sensor pixel ``(offset_x, offset_y)``; the
+helpers :meth:`CameraPreprocess.shifted` and :func:`to_full_sensor` translate
+between the cropped frame and full-sensor coordinates.
 """
 
 from __future__ import annotations
@@ -34,10 +40,15 @@ def _as_rect(value: object) -> Rect:
 
 @dataclass(frozen=True)
 class CameraPreprocess:
-    """Masks and optional square ROI for one camera."""
+    """Masks, optional square MediaPipe ROI and optional sensor ROI for one camera.
+
+    All rectangles are in full-sensor pixels.  ``is_noop`` concerns detection
+    only (masks / MediaPipe ROI); the sensor ROI is applied by the camera.
+    """
 
     masks: tuple[Rect, ...] = ()
     roi: Rect | None = None
+    sensor_roi: Rect | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "masks", tuple(_as_rect(m) for m in self.masks))
@@ -46,10 +57,35 @@ class CameraPreprocess:
             if roi[2] <= 0 or roi[2] != roi[3]:
                 raise ValueError(f"ROI must be a non-empty square, got {roi!r}")
             object.__setattr__(self, "roi", roi)
+        if self.sensor_roi is not None:
+            sroi = _as_rect(self.sensor_roi)
+            if sroi[2] <= 0 or sroi[3] <= 0 or sroi[0] < 0 or sroi[1] < 0:
+                raise ValueError(f"sensor ROI must be a non-empty rectangle, got {sroi!r}")
+            object.__setattr__(self, "sensor_roi", sroi)
 
     @property
     def is_noop(self) -> bool:
         return not self.masks and self.roi is None
+
+    def shifted(self, dx: int, dy: int, width: int, height: int) -> CameraPreprocess:
+        """Masks / MediaPipe ROI translated by (dx, dy) into a *width*×*height* frame.
+
+        Used for frames captured with a sensor ROI at offset (ox, oy): call with
+        ``dx=-ox, dy=-oy``.  Masks are clipped to the frame (dropped if outside);
+        the square ROI is fitted inside the frame, or dropped if it lies outside.
+        The sensor ROI is not carried over (it describes the frame itself).
+        """
+        masks = []
+        for x, y, w, h in self.masks:
+            r = clamp_rect((x + dx, y + dy, w, h), width, height)
+            if r is not None:
+                masks.append(r)
+        roi = None
+        if self.roi is not None:
+            x, y, side, _ = self.roi
+            if clamp_rect((x + dx, y + dy, side, side), width, height) is not None:
+                roi = fit_square_roi((x + dx, y + dy, side, side), width, height)
+        return CameraPreprocess(masks=tuple(masks), roi=roi)
 
 
 @dataclass(frozen=True)
@@ -103,6 +139,20 @@ def fit_square_roi(roi: Rect, width: int, height: int) -> Rect:
     return (x, y, side, side)
 
 
+def to_full_sensor(kps: np.ndarray, conf: np.ndarray, offset: tuple[int, int] | None) -> np.ndarray:
+    """Keypoints ``[..., 2]`` from a cropped frame → full-sensor pixels.
+
+    Adds *offset* = (x, y) only where ``conf > 0``, so zero-padded people and
+    rejected joints stay at 0.  Returns a new float32 array.
+    """
+    out = np.array(kps, dtype=np.float32, copy=True)
+    if offset is None or (offset[0] == 0 and offset[1] == 0):
+        return out
+    valid = np.asarray(conf) > 0
+    out[valid] += np.array(offset, dtype=np.float32)
+    return out
+
+
 def apply_masks(frame: np.ndarray, masks: tuple[Rect, ...] | list[Rect]) -> np.ndarray:
     """Return a copy of *frame* with every mask rectangle filled black.
 
@@ -128,13 +178,16 @@ def _camera_to_dict(cam: CameraPreprocess) -> dict:
     return {
         "masks": [list(m) for m in cam.masks],
         "roi": list(cam.roi) if cam.roi is not None else None,
+        "sensor_roi": list(cam.sensor_roi) if cam.sensor_roi is not None else None,
     }
 
 
 def _camera_from_dict(d: object) -> CameraPreprocess:
     if not isinstance(d, dict):
         return CameraPreprocess()
-    return CameraPreprocess(masks=tuple(d.get("masks") or ()), roi=d.get("roi"))
+    return CameraPreprocess(
+        masks=tuple(d.get("masks") or ()), roi=d.get("roi"), sensor_roi=d.get("sensor_roi")
+    )
 
 
 def settings_to_dict(settings: PreprocessSettings) -> dict:

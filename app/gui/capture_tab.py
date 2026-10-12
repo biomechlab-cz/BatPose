@@ -211,6 +211,8 @@ class CaptureTab(QWidget):
 
     recording_saved = Signal(str, str)  # left_avi_path, right_avi_path
     calibration_saved = Signal(str)  # calibration.yml path
+    #: Frame-setup dialog accepted: new project preprocessing settings to save.
+    preprocess_edited = Signal(object)
 
     #: Suggested capture rate during calibration — board detection is CPU-heavy
     #: and can't keep up with 50 fps, so the camera buffer drops frames.  ~20 fps
@@ -333,6 +335,14 @@ class CaptureTab(QWidget):
         self._pose_backend = None  # left-camera PoseBackend
         self._pose_backend_r = None  # right-camera PoseBackend
         self._preprocess = PreprocessSettings()  # masks / ROI for live pose
+        # Camera crop / masks bypass: manual checkbox OR any automatic reason
+        # ("calibration", "origin", "setup") → full sensor, no masks.
+        self._bypass_reasons: set[str] = set()
+        self._source = None  # the running capture source (applied crop, max fps)
+        self._built_rois: tuple = (None, None)  # sensor ROIs the source was built with
+        self._pending_setup = False  # waiting for a full-frame frame to open the dialog
+        self._frame_setup_dirty = True  # refresh the readout on the next frame
+        self._pose_submitted_offsets = ((0, 0), (0, 0))
         self._pose_calib: dict | None = None  # loaded calibration.yml as dict
         # Single in-flight pose-detection future, mirrors the ChArUco pattern.
         self._pose_future: _Future | None = None
@@ -410,8 +420,158 @@ class CaptureTab(QWidget):
         self._calib_out_edit.setText(str(Path(path) / "calibration.yml"))
 
     def set_preprocess(self, settings: PreprocessSettings) -> None:
-        """Receive masks / MediaPipe ROI; takes effect the next time live pose starts."""
+        """Receive crop / masks / MediaPipe ROI; a changed crop restarts the stream."""
         self._preprocess = settings
+        self._apply_bypass_state()
+
+    # ------------------------------------------------------------------
+    # Camera crop (sensor ROI) & masks — with automatic full-frame bypass
+    # ------------------------------------------------------------------
+
+    def _bypass_active(self) -> bool:
+        return self._bypass_check.isChecked() or bool(self._bypass_reasons)
+
+    def _effective_sensor_roi(self, side: str):
+        """Crop the camera should use now (None = full sensor)."""
+        if self._bypass_active():
+            return None
+        return getattr(self._preprocess, side).sensor_roi
+
+    def _set_auto_bypass(self, reason: str, on: bool, apply: bool = True) -> None:
+        """Add / remove an automatic full-frame reason (calibration, origin, setup)."""
+        if on:
+            self._bypass_reasons.add(reason)
+        else:
+            self._bypass_reasons.discard(reason)
+        if apply:
+            self._apply_bypass_state()
+
+    def _apply_bypass_state(self) -> None:
+        """Make the running stream / live pose match the current crop + bypass state."""
+        self._refresh_pose_wrappers()
+        self._ensure_stream_matches_rois()
+        self._update_frame_setup_label()
+
+    def _ensure_stream_matches_rois(self) -> None:
+        want = (self._effective_sensor_roi("left"), self._effective_sensor_roi("right"))
+        if self._worker is None or want == self._built_rois:
+            return
+        if self._is_recording:
+            self._status_label.setText("Camera crop change waits until recording stops.")
+            return
+        self._status_label.setText(
+            "Switching to full frame…" if want == (None, None) else "Applying camera crop…"
+        )
+        self._restart_stream_at_fps(self._fps_spin.value())
+
+    def _applied_crop(self, side: str):
+        """Crop actually applied by the running source (snapped by the camera)."""
+        applied = getattr(self._source, "sensor_roi", None) or {}
+        return applied.get(side)
+
+    def _live_pose_config(self, side: str):
+        """Masks + MediaPipe ROI for live pose, in the (possibly cropped) frame's pixels."""
+        if self._bypass_active():
+            return None
+        cfg = self._preprocess.pose_config(side)
+        crop = self._applied_crop(side) or self._effective_sensor_roi(side)
+        if crop is not None:
+            x, y, w, h = crop
+            cfg = cfg.shifted(-x, -y, w, h)
+        return cfg
+
+    def _refresh_pose_wrappers(self) -> None:
+        """Re-wrap the live pose backends with the current masks / ROI."""
+        from app.pose2d.roi import ROIBackend, wrap_backend  # noqa: PLC0415
+
+        for attr, side in (("_pose_backend", "left"), ("_pose_backend_r", "right")):
+            backend = getattr(self, attr, None)
+            if backend is None:
+                continue
+            inner = backend.inner if isinstance(backend, ROIBackend) else backend
+            setattr(self, attr, wrap_backend(inner, self._live_pose_config(side)))
+
+    def _update_frame_setup_label(self) -> None:
+        if self._bypass_active():
+            why = sorted(self._bypass_reasons) or ["manual"]
+            self._frame_setup_label.setText(
+                f"<b>Full frame</b> — crop & masks bypassed ({', '.join(why)})"
+            )
+            return
+        parts = []
+        for side, tag in (("left", "L"), ("right", "R")):
+            crop = self._applied_crop(side) or self._effective_sensor_roi(side)
+            sens = getattr(self._source, "sensor_size", None)
+            if crop is None or (sens and tuple(crop) == (0, 0, sens[0], sens[1])):
+                parts.append(f"{tag} full sensor")
+            else:
+                parts.append(f"{tag} {crop[2]}×{crop[3]} @ ({crop[0]},{crop[1]})")
+        n_masks = len(self._preprocess.left.masks) + len(self._preprocess.right.masks)
+        text = " · ".join(parts) + f" · {n_masks} mask(s)"
+        max_fps = getattr(self._source, "max_fps", None)
+        if max_fps:
+            text += f" · max ≈ {max_fps:.0f} fps"
+        self._frame_setup_label.setText(text)
+
+    def _on_edit_frame_setup(self) -> None:
+        """Grab a full-frame snapshot (restarting full-frame if needed), then edit."""
+        if self._worker is None:
+            QMessageBox.information(
+                self, "Frame setup", "Start the cameras first — the editor needs a live frame."
+            )
+            return
+        if self._is_recording:
+            QMessageBox.information(self, "Frame setup", "Stop recording first.")
+            return
+        self._pending_setup = True
+        self._set_auto_bypass("setup", True)
+
+    def _maybe_open_frame_setup(self, frame) -> None:
+        """Open the editor on the first full-frame frame after the request."""
+        if not self._pending_setup or self._built_rois != (None, None):
+            return
+        self._pending_setup = False
+        fl, fr = frame.frame_left.copy(), frame.frame_right.copy()
+        QTimer.singleShot(0, lambda: self._open_frame_setup(fl, fr))
+
+    def _open_frame_setup(self, frame_left: np.ndarray, frame_right: np.ndarray) -> None:
+        from .frame_setup_dialog import FrameSetupDialog  # noqa: PLC0415
+
+        try:
+            dlg = FrameSetupDialog(
+                self._preprocess,
+                frame_left,
+                frame_right,
+                hardware_sync=self._sync_check.isChecked(),
+                parent=self,
+            )
+            if dlg.exec():
+                new = dlg.result_settings()
+                self._preprocess = new
+                self.preprocess_edited.emit(new)  # saved via the Preprocessing tab
+        finally:
+            self._set_auto_bypass("setup", False)  # restart with the (new) crop
+
+    def _dim_masked(self, left: np.ndarray, right: np.ndarray):
+        """Dim masked areas on preview copies (detection-only masks; recordings unchanged)."""
+        if self._bypass_active() or self._last_frame is None:
+            return left, right
+        out = []
+        for img, side in ((left, "left"), (right, "right")):
+            masks = self._preprocess.pose_config(side).masks
+            if not masks:
+                out.append(img)
+                continue
+            ox, oy = getattr(self._last_frame, f"roi_offset_{side}", (0, 0))
+            h, w = img.shape[:2]
+            img = img.copy()
+            for mx, my, mw, mh in masks:
+                x0, y0 = max(0, mx - ox), max(0, my - oy)
+                x1, y1 = min(w, mx - ox + mw), min(h, my - oy + mh)
+                if x1 > x0 and y1 > y0:
+                    img[y0:y1, x0:x1] = (img[y0:y1, x0:x1] * 0.35).astype(img.dtype)
+            out.append(img)
+        return out[0], out[1]
 
     def session_state(self) -> dict:
         return {
@@ -653,6 +813,29 @@ class CaptureTab(QWidget):
         out_form.addRow("Output folder:", row_out)
         out_form.addRow("File prefix:", self._prefix_edit)
         ctrl_layout.addWidget(out_group)
+
+        # Camera crop (sensor ROI) + detection masks, edited on a live snapshot.
+        frame_group = QGroupBox("Frame setup (camera crop && masks)")
+        frame_v = QVBoxLayout(frame_group)
+        self._frame_setup_label = QLabel("Full sensor · no masks")
+        self._frame_setup_label.setWordWrap(True)
+        self._frame_setup_label.setStyleSheet("color: #888; font-size: 10px;")
+        frame_v.addWidget(self._frame_setup_label)
+        self._frame_setup_btn = QPushButton("Edit crop && masks…")
+        self._frame_setup_btn.setToolTip(
+            "Crop the camera sensor (fewer pixels sent → less bandwidth, higher max fps)\n"
+            "and mask areas out of person detection.  Opens on a full-frame snapshot."
+        )
+        self._frame_setup_btn.clicked.connect(self._on_edit_frame_setup)
+        frame_v.addWidget(self._frame_setup_btn)
+        self._bypass_check = QCheckBox("Full frame (bypass crop && masks)")
+        self._bypass_check.setToolTip(
+            "Capture the full sensor and ignore masks.  Done automatically while the\n"
+            "calibration panel is open and while setting the coordinate system."
+        )
+        self._bypass_check.toggled.connect(lambda _c: self._apply_bypass_state())
+        frame_v.addWidget(self._bypass_check)
+        ctrl_layout.addWidget(frame_group)
 
         ctrl_layout.addStretch()
 
@@ -1301,6 +1484,8 @@ class CaptureTab(QWidget):
     def _make_and_start_worker(self, source) -> None:
         """Create, wire and start a CaptureWorker around *source*."""
         self._worker = CaptureWorker(source)
+        self._source = source
+        self._frame_setup_dirty = True
         # deleteLater must be connected BEFORE our finished slot so Qt has
         # already scheduled C++ cleanup by the time we drop the Python reference.
         self._worker.finished.connect(self._worker.deleteLater)
@@ -1386,6 +1571,11 @@ class CaptureTab(QWidget):
 
     def _on_frame_ready(self, frame) -> None:
         self._last_frame = frame
+        if self._frame_setup_dirty:  # source started: applied crop / max fps now known
+            self._frame_setup_dirty = False
+            self._refresh_pose_wrappers()
+            self._update_frame_setup_label()
+        self._maybe_open_frame_setup(frame)
 
         # Feed a pending "Set coordinate system" collection (mode-independent;
         # no-op unless the button was just clicked).
@@ -1478,6 +1668,12 @@ class CaptureTab(QWidget):
                 fr = frame.frame_right.copy()
                 self._pose_submitted_fl = fl
                 self._pose_submitted_fr = fr
+                # Crop origin of these frames: added back before triangulating
+                # with the full-sensor calibration (the overlay stays in frame px).
+                self._pose_submitted_offsets = (
+                    getattr(frame, "roi_offset_left", (0, 0)),
+                    getattr(frame, "roi_offset_right", (0, 0)),
+                )
                 try:
                     self._pose_future = self._detect_pool.submit(
                         CaptureTab._pose_detect_pair,
@@ -1732,8 +1928,12 @@ class CaptureTab(QWidget):
             self._on_calib_close_clicked()
             return
 
-        # Opening calibration mode — set up the detector and show the panel.
+        # Opening calibration mode — full frame, no masks (the board may be anywhere
+        # on the sensor).  Set before _apply_calib_open so a frame-rate restart there
+        # already comes up full-frame; otherwise restart here.
+        self._set_auto_bypass("calibration", True, apply=False)
         self._apply_calib_open()
+        self._apply_bypass_state()
 
     def _on_calib_close_clicked(self) -> None:
         """Close the calibration panel, with a discard warning if frames exist.
@@ -1781,6 +1981,9 @@ class CaptureTab(QWidget):
         Live Pose button used to bypass it, leaving the stream stuck at the
         ~20 fps calibration rate ("live pose is slower").
         """
+        # Leaving calibration also ends its full-frame bypass (restored crop comes
+        # up with the fps restart below, or via _apply_bypass_state).
+        self._set_auto_bypass("calibration", False, apply=False)
         if self._calib_fps_active and self._precalib_fps is not None:
             original = self._precalib_fps
             self._calib_fps_active = False
@@ -1790,6 +1993,7 @@ class CaptureTab(QWidget):
                 self._restart_stream_at_fps(original)
             else:
                 self._fps_spin.setValue(original)
+        self._apply_bypass_state()
 
     def _apply_calib_open(self) -> None:
         """Open the calibration panel and initialise the board detector."""
@@ -1954,10 +2158,8 @@ class CaptureTab(QWidget):
         # full-frame keypoints, so triangulate_frame_pair and the overlay are unaffected.
         from app.pose2d.roi import wrap_backend  # noqa: PLC0415
 
-        self._pose_backend = wrap_backend(self._pose_backend, self._preprocess.pose_config("left"))
-        self._pose_backend_r = wrap_backend(
-            self._pose_backend_r, self._preprocess.pose_config("right")
-        )
+        self._pose_backend = wrap_backend(self._pose_backend, self._live_pose_config("left"))
+        self._pose_backend_r = wrap_backend(self._pose_backend_r, self._live_pose_config("right"))
 
         # Drop any prior smoothing state so a fresh stream starts clean.
         self._pose_filters = None
@@ -2044,9 +2246,12 @@ class CaptureTab(QWidget):
         conf_r = conf_r[:P]
 
         calib = self._pose_calib
+        from app.capture.preprocess import to_full_sensor  # noqa: PLC0415
+
+        off_l, off_r = self._pose_submitted_offsets
         joints3d, conf3d, repro = triangulate_frame_pair(
-            kps_l,
-            kps_r,
+            to_full_sensor(kps_l, conf_l, off_l),
+            to_full_sensor(kps_r, conf_r, off_r),
             conf_l,
             conf_r,
             calib["K1"],
@@ -2798,7 +3003,21 @@ class CaptureTab(QWidget):
             "ss": ss,
             "fisheye": calib.get("lens_model", "standard") == "fisheye",
         }
+        if (
+            self._worker is None
+            and self._last_frame is not None
+            and (
+                getattr(self._last_frame, "roi_offset_left", (0, 0)) != (0, 0)
+                or getattr(self._last_frame, "roi_offset_right", (0, 0)) != (0, 0)
+            )
+        ):
+            QMessageBox.warning(
+                self, "Cropped frame", "Start the cameras — the origin needs a full-frame view."
+            )
+            return
         self._set_coord_btn.setEnabled(False)
+        # Full frame, no masks, while the floor board is analysed.
+        self._set_auto_bypass("origin", True)
 
         if self._worker is not None:
             # Stream running → collect a short burst; _on_frame_ready feeds the
@@ -2838,6 +3057,7 @@ class CaptureTab(QWidget):
         except RuntimeError:  # pool already shut down (app closing)
             self._pool_shutdown = True
             self._coordsys_future = None
+            self._set_auto_bypass("origin", False, apply=False)
             self._set_coord_btn.setEnabled(True)
             return
         self._coordsys_poll.start()
@@ -2879,6 +3099,7 @@ class CaptureTab(QWidget):
         from app.calib.stereo import update_world_frame
 
         self._set_coord_btn.setEnabled(True)
+        self._set_auto_bypass("origin", False)  # restore the crop / masks
         wf = res.get("wf")
         if wf is None:
             self._calib_status_label.setText("")
@@ -2980,6 +3201,7 @@ class CaptureTab(QWidget):
         self, left: np.ndarray, right: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         """Draw the cached world-frame triad onto preview copies, if set."""
+        left, right = self._dim_masked(left, right)
         if self._world_axes_px is None:
             return left, right
         px_l, px_r = self._world_axes_px
@@ -3016,10 +3238,14 @@ class CaptureTab(QWidget):
         return draw_axes(bgr, px)
 
     def _build_source(self):
+        rois = (self._effective_sensor_roi("left"), self._effective_sensor_roi("right"))
+        self._built_rois = rois
         if not _PYSPIN_AVAILABLE:
             from app.capture import SimulatorCapture
 
-            return SimulatorCapture(fps=self._fps_spin.value())
+            return SimulatorCapture(
+                fps=self._fps_spin.value(), sensor_roi_left=rois[0], sensor_roi_right=rois[1]
+            )
 
         serial_l = self._left_combo.currentText().strip() or None
         serial_r = self._right_combo.currentText().strip() or None
@@ -3041,4 +3267,6 @@ class CaptureTab(QWidget):
             gain_db=self._gain_spin.value(),
             sync=self._sync_check.isChecked(),
             primary="left" if self._primary_left.isChecked() else "right",
+            sensor_roi_left=rois[0],
+            sensor_roi_right=rois[1],
         )

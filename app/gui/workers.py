@@ -212,13 +212,24 @@ class Pose2DWorker(_BaseWorker):
         import threading
         from concurrent.futures import ThreadPoolExecutor
 
-        from app.capture.sync_log import invalid_frames, load_sync_log, mask_invalid
+        from app.capture.preprocess import to_full_sensor
+        from app.capture.sync_log import (
+            invalid_frames,
+            load_recording_info,
+            load_sync_log,
+            mask_invalid,
+            sensor_roi,
+        )
         from app.pose2d.pipeline import process_video, save_pose2d
         from app.pose2d.roi import preprocess_meta, wrap_backend
 
         # Gap-aware recordings mark placeholder frames (camera had no image);
         # their detections must not reach triangulation.
         sync_rows = load_sync_log(self._video_left, self._video_right)
+        # Recordings made with a camera-side crop: images are smaller than the
+        # sensor, so detections are shifted back to full-sensor pixels (the
+        # calibration's coordinates) and full-sensor masks / ROI are shifted in.
+        rec_info = load_recording_info(self._video_left, self._video_right)
 
         results: dict = {}
 
@@ -230,6 +241,9 @@ class Pose2DWorker(_BaseWorker):
         def _process_one(label: str, vid: str, out: str) -> None:
             """Process one camera video in its own thread with its own backend."""
             preprocess = self._preprocess[label]
+            crop = sensor_roi(rec_info, label)
+            if crop is not None and preprocess is not None:
+                preprocess = preprocess.shifted(-crop[0], -crop[1], crop[2], crop[3])
             backend = wrap_backend(self._make_backend(), preprocess)
             try:
                 _last_milestone: list[int] = [-1]  # per-camera milestone tracker
@@ -257,7 +271,13 @@ class Pose2DWorker(_BaseWorker):
                 )
                 if not self._cancelled:
                     if preprocess is not None and not preprocess.is_noop:
-                        meta["preprocess"] = preprocess_meta(preprocess)
+                        # recorded in full-sensor coords (as configured)
+                        meta["preprocess"] = preprocess_meta(self._preprocess[label])
+                    if crop is not None:
+                        kps = to_full_sensor(kps, conf, (crop[0], crop[1]))
+                        meta["sensor_roi"] = list(crop)
+                        if rec_info.get("sensor_size"):
+                            meta["image_size"] = list(rec_info["sensor_size"])
                     invalid = invalid_frames(sync_rows, label)
                     if invalid.size:
                         mask_invalid(conf, invalid)
@@ -480,16 +500,17 @@ class CaptureWorker(_BaseWorker):
         first_hw_ns: int | None = None
         last_hw_ns: int | None = None
 
-        def _start_writers(h: int, w: int) -> None:
+        def _start_writers(size_l: tuple[int, int], size_r: tuple[int, int]) -> None:
+            # Each camera has its own frame size (camera crops may differ).
             nonlocal q_l, q_r, thread_l, thread_r, ts_fh
             fps = self._source.fps
             # Open both writers HERE (producer thread) so a bad path / missing
             # codec aborts recording with a visible error instead of silently
             # producing an unplayable file (cv2 write() on an unopened writer
             # is a no-op).  The opened writers are handed to the threads.
-            writer_l = self._open_video_writer(self._out_left, fps, w, h)
+            writer_l = self._open_video_writer(self._out_left, fps, size_l[1], size_l[0])
             try:
-                writer_r = self._open_video_writer(self._out_right, fps, w, h)
+                writer_r = self._open_video_writer(self._out_right, fps, size_r[1], size_r[0])
             except Exception:
                 writer_l.release()
                 raise
@@ -500,16 +521,17 @@ class CaptureWorker(_BaseWorker):
             q_r = queue.Queue()
             errors_l.clear()
             errors_r.clear()
-            blank = np.zeros((h, w, 3), dtype=np.uint8)
+            blank_l = np.zeros((*size_l, 3), dtype=np.uint8)
+            blank_r = np.zeros((*size_r, 3), dtype=np.uint8)
             thread_l = threading.Thread(
                 target=self._camera_writer,
-                args=(q_l, writer_l, errors_l, blank),
+                args=(q_l, writer_l, errors_l, blank_l),
                 name="capture-writer-left",
                 daemon=True,
             )
             thread_r = threading.Thread(
                 target=self._camera_writer,
-                args=(q_r, writer_r, errors_r, blank),
+                args=(q_r, writer_r, errors_r, blank_r),
                 name="capture-writer-right",
                 daemon=True,
             )
@@ -600,11 +622,10 @@ class CaptureWorker(_BaseWorker):
 
                 # Transition: idle → recording
                 if self._do_record and not was_recording:
-                    h, w = frame.frame_left.shape[:2]
                     dropped_frames = 0
                     rec_idx = 0
                     first_hw_ns = last_hw_ns = None
-                    _start_writers(h, w)
+                    _start_writers(frame.frame_left.shape[:2], frame.frame_right.shape[:2])
                     was_recording = True
 
                 # Transition: recording → idle
