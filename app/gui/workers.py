@@ -98,10 +98,12 @@ class CalibWorker(_BaseWorker):
         masks_right: tuple | list = (),
         intrinsics_path=None,  # file path or ("library", serial_l, serial_r) → extrinsics only
         camera_serials: dict | None = None,  # {"left": serial, "right": serial}
+        pool_serials: dict | None = None,  # calibrate + add frames to the camera library
         parent=None,
     ):
         super().__init__(parent)
         self._camera_serials = camera_serials
+        self._pool_serials = pool_serials
         self._video_left = video_left
         self._video_right = video_right
         self._board_cfg = board_cfg
@@ -161,6 +163,7 @@ class CalibWorker(_BaseWorker):
             masks_right=self._masks_right,
             fixed_intrinsics=fixed_intrinsics,
             camera_serials=self._camera_serials,
+            pool_serials=self._pool_serials,
         )
         return result
 
@@ -742,10 +745,12 @@ class LiveCalibWorker(_BaseWorker):
         all_det_r: list | None = None,  # DetectionResult list — right intrinsics pool
         intrinsics_path=None,  # file path or ("library", serial_l, serial_r) → extrinsics only
         camera_serials: dict | None = None,  # {"left": serial, "right": serial}
+        pool_serials: dict | None = None,  # calibrate + add frames to the camera library
         parent=None,
     ):
         super().__init__(parent)
         self._camera_serials = camera_serials
+        self._pool_serials = pool_serials
         self._selections = selections
         self._img_size = img_size
         self._board_cfg = board_cfg
@@ -766,14 +771,29 @@ class LiveCalibWorker(_BaseWorker):
 
             check_compatible(fixed_intrinsics, self._img_size, label)
 
+        det_l, det_r = self._all_det_l, self._all_det_r
+        pool_tags = None
+        if self._pool_serials and fixed_intrinsics is None:
+            # Solve each camera's intrinsics from this session + its library pool.
+            from app.calib.intrinsics import pooled_detections
+
+            det_l, det_r, pool_tags = pooled_detections(
+                self._pool_serials, list(det_l or []), list(det_r or []), self._img_size, label
+            )
+            self._progress(
+                2,
+                f"Intrinsics from {len(det_l)} left / {len(det_r)} right frames "
+                "(this session + camera library pool)",
+            )
+
         if use_fisheye:
             calib = calibrate_stereo_fisheye(
                 self._selections,
                 self._img_size,
                 progress_cb=self._progress,
                 cancel_check=self._check_cancelled,
-                all_det_l=self._all_det_l,
-                all_det_r=self._all_det_r,
+                all_det_l=det_l,
+                all_det_r=det_r,
                 fixed_intrinsics=fixed_intrinsics,
             )
         else:
@@ -783,8 +803,8 @@ class LiveCalibWorker(_BaseWorker):
                 intrinsics_flags=intrinsics_flags,
                 progress_cb=self._progress,
                 cancel_check=self._check_cancelled,
-                all_det_l=self._all_det_l,
-                all_det_r=self._all_det_r,
+                all_det_l=det_l,
+                all_det_r=det_r,
                 fixed_intrinsics=fixed_intrinsics,
             )
         if self._cancelled:
@@ -793,6 +813,20 @@ class LiveCalibWorker(_BaseWorker):
             calib["intrinsics_source"] = fixed_intrinsics["source"]
         if self._camera_serials:
             calib["camera_serials"] = dict(self._camera_serials)
+        if pool_tags is not None:
+            from app.calib.intrinsics import store_pools_and_intrinsics
+
+            calib.setdefault("lens_model", "standard")
+            store_pools_and_intrinsics(
+                self._pool_serials,
+                det_l,
+                det_r,
+                pool_tags,
+                self._img_size,
+                label,
+                calib,
+                self._board_cfg,
+            )
 
         save_calibration(calib, self._board_cfg, self._output_path)
         return self._output_path

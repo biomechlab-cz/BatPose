@@ -70,6 +70,13 @@ class IntrinsicsSourceWidget(QGroupBox):
         layout = QVBoxLayout(self)
         self._calibrate_radio = QRadioButton("Calibrate from this footage")
         self._calibrate_radio.setChecked(True)
+        self._pool_radio = QRadioButton("Calibrate and add to camera library (by serial)")
+        self._pool_radio.setToolTip(
+            "Each camera's intrinsics are solved from this session's board frames PLUS the\n"
+            "frames collected for that camera in earlier sessions; the grown frame pool and\n"
+            "the new intrinsics are saved to the library.  Only valid while the lens focus /\n"
+            "zoom is unchanged — clear the pool after touching a lens."
+        )
         self._library_radio = QRadioButton("Reuse from camera library (by serial)")
         self._library_radio.setToolTip(
             "Each camera's lens / focal calibration is stored under its serial number.\n"
@@ -77,7 +84,12 @@ class IntrinsicsSourceWidget(QGroupBox):
         )
         self._reuse_radio = QRadioButton("Reuse from a file (extrinsics only)")
         self._reuse_radio.setToolTip("Accepts an intrinsics.yml or any calibration.yml.")
-        for radio in (self._calibrate_radio, self._library_radio, self._reuse_radio):
+        for radio in (
+            self._calibrate_radio,
+            self._pool_radio,
+            self._library_radio,
+            self._reuse_radio,
+        ):
             radio.toggled.connect(self._on_mode_changed)
             layout.addWidget(radio)
 
@@ -108,6 +120,13 @@ class IntrinsicsSourceWidget(QGroupBox):
         btns.addWidget(self._save_library_btn)
         btns.addWidget(self._export_btn)
         layout.addLayout(btns)
+        self._clear_pool_btn = QPushButton("Clear frame pool…")
+        self._clear_pool_btn.setToolTip(
+            "Forget the board frames collected for the connected cameras (e.g. after a\n"
+            "lens focus / zoom change).  Their saved intrinsics are kept."
+        )
+        self._clear_pool_btn.clicked.connect(self._on_clear_pool)
+        layout.addWidget(self._clear_pool_btn)
         self._on_mode_changed()
 
     # ── Public API ───────────────────────────────────────────────────
@@ -122,8 +141,20 @@ class IntrinsicsSourceWidget(QGroupBox):
             return ("library", s["left"], s["right"])
         return None
 
+    def pool_serials(self) -> dict | None:
+        """``{"left", "right"}`` serials when frames should be added to the library pools."""
+        if not self._pool_radio.isChecked():
+            return None
+        left, right = self._serials()
+        return {"left": left, "right": right} if left and right else None
+
+    def set_pool_mode(self) -> None:
+        self._pool_radio.setChecked(True)
+
     def is_ready(self) -> bool:
         """False when a reuse option is selected but nothing valid is loaded."""
+        if self._pool_radio.isChecked():
+            return self.pool_serials() is not None
         if self._reuse_radio.isChecked():
             return self._loaded is not None
         if self._library_radio.isChecked():
@@ -201,12 +232,52 @@ class IntrinsicsSourceWidget(QGroupBox):
         self._browse_btn.setEnabled(reuse)
         if self._library_radio.isChecked():
             self.refresh_library()
+        elif self._pool_radio.isChecked():
+            self._show_pool_info()
         elif reuse:
             self._info.setText(describe(self._loaded) if self._loaded else "")
         else:
             self._info.setText("")
         self._emit_lock()
         self.refresh_export()
+
+    def _show_pool_info(self) -> None:
+        from app.calib.intrinsics import pool_summary
+
+        left, right = self._serials()
+        if not left or not right:
+            self._info.setText(
+                "<span style='color:#e74c3c'>Camera serials unknown — connect the cameras "
+                "(live) or use recordings with a _sync.json (offline).</span>"
+            )
+            return
+        self._info.setText(
+            f"Frame pool: {left} — {pool_summary(left)}; {right} — {pool_summary(right)}. "
+            "This session's frames will be added."
+        )
+
+    def _on_clear_pool(self) -> None:
+        from app.calib.intrinsics import clear_frame_pool
+
+        left, right = self._serials()
+        serials = [s for s in (left, right) if s]
+        if not serials:
+            QMessageBox.information(self, "Frame pool", "Camera serials unknown.")
+            return
+        ans = QMessageBox.question(
+            self,
+            "Clear frame pool",
+            f"Forget the collected board frames of camera(s) {', '.join(serials)}?\n\n"
+            "Their saved intrinsics stay in the library.",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        for s in serials:
+            clear_frame_pool(s)
+        if self._pool_radio.isChecked():
+            self._show_pool_info()
+        else:
+            self._info.setText("Frame pool cleared.")
 
     def _active(self) -> dict | None:
         if self._reuse_radio.isChecked():

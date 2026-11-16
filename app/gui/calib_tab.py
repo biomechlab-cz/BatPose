@@ -449,6 +449,7 @@ class CalibTab(QWidget):
             masks_right=masks_r,
             intrinsics_path=intrinsics_path,
             camera_serials=self._serials_dict(),
+            pool_serials=self._intrinsics.pool_serials(),
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.finished.connect(self._on_finished)

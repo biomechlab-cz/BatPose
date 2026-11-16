@@ -268,3 +268,182 @@ def load_library_intrinsics(
     if out["D1"].size != out["D2"].size:
         raise ValueError("The two cameras' saved intrinsics use different distortion models.")
     return out
+
+
+# ── Frame pool: accumulate board detections per camera across sessions ──────
+
+#: Detections kept per camera.  Larger pools are thinned to a spatially balanced
+#: subset (phase-1 calibration subsamples further anyway).
+POOL_MAX_FRAMES = 400
+
+
+def frame_pool_path(serial: str, library_dir: str | Path | None = None) -> Path:
+    p = library_path(serial, library_dir)
+    return p.with_name(f"{p.stem}_frames.npz")
+
+
+def load_frame_pool(serial: str, library_dir: str | Path | None = None):
+    """``(detections, meta)`` of a camera's pooled board detections, or None.
+
+    *detections* are ``DetectionResult`` objects (metric board points + pixels);
+    *meta* holds ``image_size``, ``lens_model`` and ``sessions`` (one tag per frame).
+    """
+    from .board import DetectionResult
+
+    path = frame_pool_path(serial, library_dir)
+    if not path.is_file():
+        return None
+    d = np.load(path, allow_pickle=False)
+    starts = d["starts"]
+    obj, img, ids = d["obj_pts"], d["img_pts"], d["ids"]
+    dets = []
+    for k in range(len(starts) - 1):
+        a, b = int(starts[k]), int(starts[k + 1])
+        dets.append(
+            DetectionResult(
+                obj_pts=obj[a:b].astype(np.float32),
+                img_pts=img[a:b].astype(np.float32),
+                ids=ids[a:b].astype(np.int32),
+            )
+        )
+    meta = {
+        "image_size": tuple(int(v) for v in d["image_size"]),
+        "lens_model": str(d["lens_model"]),
+        "sessions": [str(s) for s in d["sessions"]],
+    }
+    return dets, meta
+
+
+def save_frame_pool(
+    serial: str,
+    detections: list,
+    sessions: list[str],
+    image_size: tuple[int, int],
+    lens_model: str,
+    library_dir: str | Path | None = None,
+    max_frames: int = POOL_MAX_FRAMES,
+) -> Path:
+    """Write a camera's pool (thinned to *max_frames* with balanced image coverage)."""
+    from .stereo import _spatial_subsample
+
+    if len(detections) != len(sessions):
+        raise ValueError("one session tag per detection is required")
+    tag = {id(d): s for d, s in zip(detections, sessions)}
+    kept = _spatial_subsample(list(detections), tuple(image_size), max_frames)
+    sizes = [len(d.img_pts) for d in kept]
+    starts = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+    empty2, empty3 = np.zeros((0, 2), np.float32), np.zeros((0, 3), np.float32)
+    path = frame_pool_path(serial, library_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        path,
+        obj_pts=np.concatenate([d.obj_pts.reshape(-1, 3) for d in kept]) if kept else empty3,
+        img_pts=np.concatenate([d.img_pts.reshape(-1, 2) for d in kept]) if kept else empty2,
+        ids=np.concatenate(
+            [
+                (np.asarray(d.ids) if d.ids is not None else np.arange(len(d.img_pts))).reshape(-1)
+                for d in kept
+            ]
+        ).astype(np.int32)
+        if kept
+        else np.zeros(0, np.int32),
+        starts=starts,
+        sessions=np.array([tag[id(d)] for d in kept]),
+        image_size=np.array(image_size, dtype=np.int64),
+        lens_model=np.array(lens_model),
+    )
+    return path
+
+
+def clear_frame_pool(serial: str, library_dir: str | Path | None = None) -> bool:
+    path = frame_pool_path(serial, library_dir)
+    if path.is_file():
+        path.unlink()
+        return True
+    return False
+
+
+def pool_summary(serial: str, library_dir: str | Path | None = None) -> str:
+    """e.g. '180 frames from 3 sessions' or 'empty'."""
+    pool = load_frame_pool(serial, library_dir)
+    if pool is None or not pool[0]:
+        return "empty"
+    dets, meta = pool
+    return f"{len(dets)} frames from {len(set(meta['sessions']))} session(s)"
+
+
+def merge_with_pool(
+    serial: str,
+    new_dets: list,
+    image_size: tuple[int, int],
+    lens_model: str,
+    library_dir: str | Path | None = None,
+) -> tuple[list, list[str]]:
+    """This session's detections + the camera's pool, with one session tag each.
+
+    Raises ``ValueError`` when the pool was collected at another image size or
+    with another lens model — mixing those would corrupt the intrinsics.
+    """
+    session = datetime.now().isoformat(timespec="seconds")
+    dets, tags = list(new_dets), [session] * len(new_dets)
+    pool = load_frame_pool(serial, library_dir)
+    if pool is not None and pool[0]:
+        old, meta = pool
+        if tuple(meta["image_size"]) != tuple(int(v) for v in image_size):
+            raise ValueError(
+                f"Camera {serial}: its frame pool is for {meta['image_size'][0]}×"
+                f"{meta['image_size'][1]} images, this footage is {image_size[0]}×"
+                f"{image_size[1]}. Clear the pool or calibrate without it."
+            )
+        if meta["lens_model"] != lens_model:
+            raise ValueError(
+                f"Camera {serial}: its frame pool uses the '{meta['lens_model']}' lens model, "
+                f"'{lens_model}' is selected. Clear the pool or pick the same model."
+            )
+        dets += old
+        tags += meta["sessions"]
+    return dets, tags
+
+
+def pooled_detections(
+    serials: dict[str, str],
+    dets_left: list,
+    dets_right: list,
+    image_size: tuple[int, int],
+    lens_family_name: str,
+    library_dir: str | Path | None = None,
+):
+    """Extend both cameras' detections with their library pools (by serial).
+
+    Returns ``(dets_left, dets_right, tags)`` where *tags* = ``{"left": [...],
+    "right": [...]}`` holds one session tag per detection, for
+    :func:`store_pools_and_intrinsics`.
+    """
+    left, tags_l = merge_with_pool(
+        serials["left"], dets_left, image_size, lens_family_name, library_dir
+    )
+    right, tags_r = merge_with_pool(
+        serials["right"], dets_right, image_size, lens_family_name, library_dir
+    )
+    return left, right, {"left": tags_l, "right": tags_r}
+
+
+def store_pools_and_intrinsics(
+    serials: dict[str, str],
+    dets_left: list,
+    dets_right: list,
+    tags: dict[str, list[str]],
+    image_size: tuple[int, int],
+    lens_family_name: str,
+    calib: dict,
+    board_cfg: dict | None = None,
+    library_dir: str | Path | None = None,
+) -> None:
+    """After a successful calibration: save the grown pools and the new K / D."""
+    save_frame_pool(
+        serials["left"], dets_left, tags["left"], image_size, lens_family_name, library_dir
+    )
+    save_frame_pool(
+        serials["right"], dets_right, tags["right"], image_size, lens_family_name, library_dir
+    )
+    save_camera_intrinsics(calib, serials, library_dir, board_cfg=board_cfg)

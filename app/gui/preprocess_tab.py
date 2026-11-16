@@ -39,6 +39,7 @@ from app.capture.preprocess import (
     Rect,
     fit_square_roi,
     load_preprocess,
+    preprocess_needs_review,
     save_preprocess,
 )
 
@@ -746,6 +747,13 @@ class PreprocessTab(QWidget):
         try:
             settings = load_preprocess(path)
             self._status.setText(f"Project: {Path(path).name} — saved to preprocess.json")
+            if preprocess_needs_review(path):
+                self._status.setText(
+                    "<span style='color:#e67e22'>⚠ These masks / MediaPipe ROI were saved by an "
+                    "older version. If they were drawn on a camera-cropped recording they are "
+                    "now in the wrong place — check them on a video and redraw if needed "
+                    "(any edit re-saves them in sensor pixels).</span>"
+                )
         except ValueError as exc:
             settings = PreprocessSettings()
             self._status.setText(f"Ignored invalid preprocess.json: {exc}")

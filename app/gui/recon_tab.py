@@ -1162,9 +1162,11 @@ class ReconTab(QWidget):
             T = joints3d.shape[0]
             fps = float(meta.get("fps", 30.0))
 
+            # Open on the first reconstructed frame (the viewer already shows it).
+            first = self._viewer.first_valid_frame()
             self._slider.setRange(0, max(0, T - 1))
-            self._slider.setValue(0)
-            self._frame_label.setText(self._frame_label_text(0, T))
+            self._slider.setValue(first)
+            self._frame_label.setText(self._frame_label_text(first, T))
             self._fps_label.setText(f"{fps:.1f} fps")
             self._pose3d_path = path
             self._base_fps = fps
@@ -1183,12 +1185,35 @@ class ReconTab(QWidget):
             self._refresh_2d_preview()
 
             self._log_msg(f"Loaded {path} — {T} frames, {joints3d.shape[1]} person(s)")
+            self._log_view_summary(meta)
             # Notify downstream consumers (Analysis tab) that fresh data is
             # available — applies to auto-load on startup, manual file open
             # via the "Load pose3d.npz…" button, *and* pipeline completion.
             self.pose3d_ready.emit(path)
         except Exception as e:
             self._log_msg(f"Failed to load {path}: {e}")
+
+    def _log_view_summary(self, meta: dict) -> None:
+        """Log what reached the 3D view, so an empty view explains itself."""
+        s = self._viewer.data_summary()
+        frame = meta.get("coordinate_frame", "opencv")
+        where = "floor world frame" if frame == "world" else "left-camera frame"
+        if not s["joints"]:
+            self._log_msg(
+                "<span style='color:#e74c3c'>⚠  3D view: no reconstructed joints in any frame "
+                "— every joint was rejected (see the joint table after a run).</span>"
+            )
+            return
+        self._log_msg(
+            f"3D view: {s['joints']} joints in {s['frames_with_joints']}/{s['frames']} frames "
+            f"(first at frame {s['first_frame']}), centred at {tuple(s['centre'])} m in the "
+            f"{where}, span {s['span_m']} m."
+        )
+        if s["span_m"] > 20:
+            self._log_msg(
+                "<span style='color:#e67e22'>⚠  The 3D points spread over more than 20 m — "
+                "likely a calibration / world-frame problem; the skeleton may look tiny.</span>"
+            )
 
     def _upgrade_cached_world_frame(self, path, joints3d, conf3d, repro, meta):
         """Re-express a camera-frame cache in the floor world frame, if one exists.

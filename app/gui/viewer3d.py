@@ -223,6 +223,10 @@ class SkeletonViewer3D(QWidget):
         self._set_origin_note(False)
         legend.addWidget(self._origin_note)
         legend.addStretch()
+        # Explains an empty view (e.g. "No 3D joints in this frame …").
+        self._frame_note = QLabel("")
+        self._frame_note.setStyleSheet("color: #e67e22;")
+        legend.addWidget(self._frame_note)
         # Wrap in a label-row widget
         legend_widget = QWidget()
         legend_widget.setLayout(legend)
@@ -266,11 +270,40 @@ class SkeletonViewer3D(QWidget):
 
         self._current_frame = 0
         self._rebuild_items()
-        self.show_frame(0)
+        # Open on the first frame that actually has a reconstructed joint — a clip
+        # whose subject walks in later would otherwise open on an empty view.
+        self.show_frame(self.first_valid_frame())
         pts = self._valid_points()
-        if pts is not None:
-            self._place_grid(self._grid, pts)
-        self._fit_camera_to_data()
+        try:
+            if pts is not None:
+                self._place_grid(self._grid, pts)
+            self._fit_camera_to_data()
+        except Exception as exc:  # a GL / pyqtgraph difference must never blank the view
+            print(f"[viewer3d] framing failed, keeping the default view: {exc}")
+
+    def first_valid_frame(self) -> int:
+        """Index of the first frame with any joint of confidence > 0.1 (0 if none)."""
+        if self._conf3d is None or self._T == 0:
+            return 0
+        per_frame = (np.asarray(self._conf3d).reshape(self._T, -1) > 0.1).any(axis=1)
+        idx = np.flatnonzero(per_frame)
+        return int(idx[0]) if idx.size else 0
+
+    def data_summary(self) -> dict:
+        """What reached the viewer: valid joints, frames with joints, centre and span (m)."""
+        pts = self._valid_points()
+        if pts is None or self._conf3d is None:
+            return {"joints": 0, "frames_with_joints": 0, "frames": self._T}
+        per_frame = (np.asarray(self._conf3d).reshape(self._T, -1) > 0.1).any(axis=1)
+        lo, hi = robust_extent(pts)
+        return {
+            "joints": int(len(pts)),
+            "frames_with_joints": int(per_frame.sum()),
+            "frames": int(self._T),
+            "first_frame": self.first_valid_frame(),
+            "centre": [round(float(v), 2) for v in (lo + hi) / 2],
+            "span_m": round(float(np.linalg.norm(hi - lo)), 2),
+        }
 
     def _valid_points(self) -> np.ndarray | None:
         """All joints with confidence > 0.1 (viewer coordinates), or None."""
@@ -398,9 +431,13 @@ class SkeletonViewer3D(QWidget):
         self._live_refitted = True
         allpts = np.concatenate(self._live_points)
         self._live_points = []
-        if self._live_world:
-            self._place_grid(self._live_floor_item, allpts)
-        center, distance = robust_fit(allpts)
+        try:
+            if self._live_world:
+                self._place_grid(self._live_floor_item, allpts)
+            center, distance = robust_fit(allpts)
+        except Exception as exc:  # never let view framing break live tracking
+            print(f"[viewer3d] live refit failed: {exc}")
+            return
         try:
             from pyqtgraph import Vector  # noqa: PLC0415
 
@@ -507,6 +544,21 @@ class SkeletonViewer3D(QWidget):
         t = max(0, min(t, self._T - 1))
         self._current_frame = t
         self._update_items(t)
+        self._update_frame_note(t)
+
+    def _update_frame_note(self, t: int) -> None:
+        """Say why the view is empty when frame *t* has no reconstructed joints."""
+        if self._live_mode or self._conf3d is None or self._T <= 1:
+            self._frame_note.setText("")
+            return
+        conf = np.asarray(self._conf3d)
+        if (conf[t] > 0.1).any():
+            self._frame_note.setText("")
+            return
+        pct = 100.0 * (conf.reshape(self._T, -1) > 0.1).any(axis=1).mean()
+        self._frame_note.setText(
+            f"No 3D joints in this frame (reconstructed in {pct:.0f}% of frames)"
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers

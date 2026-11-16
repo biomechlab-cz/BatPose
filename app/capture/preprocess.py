@@ -203,7 +203,33 @@ def settings_to_dict(settings: PreprocessSettings) -> dict:
     d = asdict(settings)
     d["left"] = _camera_to_dict(settings.left)
     d["right"] = _camera_to_dict(settings.right)
+    # Marks the rectangles as full-sensor pixels.  Files written before this key
+    # existed may hold rectangles drawn on a camera-cropped video (crop pixels).
+    d["coords"] = "sensor"
     return d
+
+
+def preprocess_needs_review(project_dir: str | Path | None) -> bool:
+    """True for a preprocess.json from before sensor coordinates were guaranteed.
+
+    Such a file may hold masks / a MediaPipe ROI drawn on a camera-cropped video,
+    i.e. in crop pixels, which are now read as sensor pixels (wrong position).
+    Only files that actually contain masks or a MediaPipe ROI need review.
+    """
+    if not project_dir:
+        return False
+    path = Path(project_dir) / PREPROCESS_FILENAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("coords") == "sensor":
+        return False
+    for side in ("left", "right"):
+        cam = data.get(side) or {}
+        if cam.get("masks") or cam.get("roi"):
+            return True
+    return False
 
 
 def settings_from_dict(d: dict) -> PreprocessSettings:

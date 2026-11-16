@@ -1164,6 +1164,7 @@ def run_calibration_pipeline(
     masks_right: tuple | list = (),
     fixed_intrinsics: dict | None = None,
     camera_serials: dict | None = None,
+    pool_serials: dict | None = None,
 ) -> str | None:
     """
     Full calibration pipeline: frame extraction → stereo calibration → save.
@@ -1247,16 +1248,32 @@ def run_calibration_pipeline(
     h, w = selections[0].frame_left.shape[:2]
     img_size = (w, h)
 
+    if lens_model == "fisheye":
+        family = "fisheye"
+    elif intrinsics_flags & cv2.CALIB_RATIONAL_MODEL:
+        family = "wide-angle"
+    else:
+        family = "standard"
     if fixed_intrinsics is not None:
         from .intrinsics import check_compatible
 
-        if lens_model == "fisheye":
-            family = "fisheye"
-        elif intrinsics_flags & cv2.CALIB_RATIONAL_MODEL:
-            family = "wide-angle"
-        else:
-            family = "standard"
         check_compatible(fixed_intrinsics, img_size, family)
+
+    # "Calibrate and add to camera library": each camera's intrinsics are solved
+    # from this session's detections PLUS the frames pooled from earlier sessions.
+    pool_tags = None
+    if pool_serials and fixed_intrinsics is None:
+        from .intrinsics import pooled_detections
+
+        all_det_l, all_det_r, pool_tags = pooled_detections(
+            pool_serials, all_det_l, all_det_r, img_size, family
+        )
+        if progress_cb:
+            progress_cb(
+                50,
+                f"Intrinsics from {len(all_det_l)} left / {len(all_det_r)} right frames "
+                "(this session + camera library pool)",
+            )
 
     if lens_model == "fisheye":
         # Fisheye rigs MUST go through the θ-based model — calibrate_stereo's
@@ -1291,6 +1308,13 @@ def run_calibration_pipeline(
         return None
 
     save_calibration(calib_data, board_cfg, output_path)
+    if pool_tags is not None:
+        from .intrinsics import store_pools_and_intrinsics
+
+        calib_data.setdefault("lens_model", "standard")
+        store_pools_and_intrinsics(
+            pool_serials, all_det_l, all_det_r, pool_tags, img_size, family, calib_data, board_cfg
+        )
     return output_path
 
 

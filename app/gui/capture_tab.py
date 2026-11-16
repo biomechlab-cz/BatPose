@@ -532,6 +532,9 @@ class CaptureTab(QWidget):
         )
         if limit:
             tail += f" · max {limit:.0f} fps ({reason})"
+        stale = None if self._bypass_active() else self._stale_detection_rects()
+        if stale:
+            tail += f"<br><span style='color:#e67e22'>{stale}</span>"
         self._frame_setup_label.setText(f"{head}<br>{tail}")
 
     # ------------------------------------------------------------------
@@ -2192,6 +2195,7 @@ class CaptureTab(QWidget):
         from app.calib.stereo import load_calibration  # noqa: PLC0415
 
         self._pose_calib = load_calibration(calib_path)
+        self._pose_calib_path = calib_path  # shown in the status when tracking fails
 
         # Build the backend on the main thread (it owns C++ resources / model load).
         # Using the same instance for both cameras means detect() is serialised
@@ -2374,14 +2378,18 @@ class CaptureTab(QWidget):
         # stereo-calibration problem, not a detection one — surface it loudly
         # instead of silently showing an empty 3D viewer.
         calib_bad = (np.isfinite(med_err) and med_err > self._POSE_REPROJ_WARN_PX) or n_valid == 0
-        if calib_bad:
+        size_problem = self._pose_size_problem()
+        if size_problem:
+            self._pose_status_label.setText(f"<span style='color:#e74c3c'>⚠ {size_problem}</span>")
+        elif calib_bad:
             self._pose_status_label.setText(
                 f"<span style='color:#e74c3c'>⚠ Pose detected, but 3D triangulation is failing</span> "
                 f"<span style='color:#aaa'>· joints {n_valid}/{n_total} valid · "
                 f"median reproj {med_err:.0f} px</span><br>"
-                f"<span style='color:#e67e22'>The stereo calibration looks unreliable for this "
-                f"volume (good is &lt; 20 px). Re-run Calibration — widen the camera baseline / "
-                f"reduce toe-in and cover more of the view with the board.</span>"
+                f"<span style='color:#aaa'>{self._pose_diagnostics(conf_l, conf_r)}</span><br>"
+                f"<span style='color:#e67e22'>Check that this calibration belongs to these "
+                f"cameras in their current position (good is &lt; 20 px); otherwise re-run "
+                f"Calibration and cover more of the view with the board.</span>"
             )
         else:
             self._pose_status_label.setText(
@@ -2391,6 +2399,59 @@ class CaptureTab(QWidget):
         self._pose_metrics_label.setText(
             f"mean reproj err: {mean_err:.2f} px" if np.isfinite(mean_err) else "mean reproj err: —"
         )
+
+    def _pose_diagnostics(self, conf_l: np.ndarray, conf_r: np.ndarray) -> str:
+        """Facts that separate geometry problems from detection problems."""
+        off_l, off_r = self._pose_submitted_offsets
+        name = Path(getattr(self, "_pose_calib_path", "") or "?").name
+        med_l = float(np.median(conf_l)) if np.size(conf_l) else float("nan")
+        med_r = float(np.median(conf_r)) if np.size(conf_r) else float("nan")
+        parts = [
+            f"calibration: {name}",
+            f"crop offsets L {tuple(off_l)} / R {tuple(off_r)}",
+            f"2D confidence L {med_l:.2f} / R {med_r:.2f}",
+        ]
+        stale = self._stale_detection_rects()
+        if stale:
+            parts.append(stale)
+        return " · ".join(parts)
+
+    def _pose_size_problem(self) -> str | None:
+        """Calibration made for a different sensor size than the connected cameras."""
+        sens = getattr(self._source, "sensor_size", None)
+        if not sens or self._pose_calib is None:
+            return None
+        cal = tuple(int(v) for v in self._pose_calib.get("image_size", ()))
+        if cal and tuple(int(v) for v in sens) != cal:
+            return (
+                f"The calibration is for {cal[0]}×{cal[1]} images but the cameras' sensor is "
+                f"{sens[0]}×{sens[1]} — use a full-frame calibration of these cameras."
+            )
+        return None
+
+    def _stale_detection_rects(self) -> str | None:
+        """Warn when the MediaPipe ROI / masks lie mostly outside the camera crop.
+
+        Rectangles drawn on a cropped video before they were stored in sensor
+        pixels end up in the wrong place; MediaPipe then sees the wrong region.
+        """
+        from app.capture.preprocess import clamp_rect  # noqa: PLC0415
+
+        issues = []
+        for side, tag in (("left", "L"), ("right", "R")):
+            crop = self._applied_crop(side) or self._effective_sensor_roi(side)
+            cfg = self._preprocess.pose_config(side)
+            if crop is None or cfg.roi is None:
+                continue
+            x, y, w, h = crop
+            rx, ry, rs, _ = cfg.roi
+            inter = clamp_rect((rx - x, ry - y, rs, rs), w, h)
+            overlap = (inter[2] * inter[3]) / float(rs * rs) if inter else 0.0
+            if overlap < 0.5:
+                issues.append(f"{tag} MediaPipe ROI {overlap:.0%} inside the crop")
+        if issues:
+            return "⚠ " + ", ".join(issues) + " — redraw it in the Preprocessing tab"
+        return None
 
     def _apply_pose_smoothing(
         self,
@@ -2891,6 +2952,7 @@ class CaptureTab(QWidget):
             all_det_l=list(self._calib_left_dets),
             all_det_r=list(self._calib_right_dets),
             intrinsics_path=self._calib_intrinsics.intrinsics_path(),
+            pool_serials=self._calib_intrinsics.pool_serials(),
             camera_serials=dict(zip(("left", "right"), self._camera_serials()))
             if all(self._camera_serials())
             else None,
