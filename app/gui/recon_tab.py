@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from app.capture.preprocess import PreprocessSettings
 
 from .error_dialog import show_worker_error
+from .layout_state import remember_splitter
 from .pose2d_preview import Pose2DPreview, derive_pose2d_paths
 from .sensor_plots import SensorPlotsWidget
 from .viewer3d import SkeletonViewer3D
@@ -240,7 +241,7 @@ class ReconTab(QWidget):
         # ── Left panel: controls ──────────────────────────────────────
         ctrl_panel = QWidget()
         ctrl_layout = QVBoxLayout(ctrl_panel)
-        ctrl_panel.setFixedWidth(340)
+        ctrl_panel.setMinimumWidth(300)
 
         # Videos
         vid_group = QGroupBox("Exercise Videos")
@@ -435,18 +436,24 @@ class ReconTab(QWidget):
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
 
-        # Small 2D previews to sanity-check pose detection
+        # Top row: small 2D previews (sanity-check pose detection) | 3D viewer.
         self._preview_2d = Pose2DPreview()
-        right_layout.addWidget(self._preview_2d)
-
         self._viewer = SkeletonViewer3D()
-        # Movesense ECG/HR/IMU plots under the 3D view (hidden without sensor data).
+        top_split = QSplitter(Qt.Orientation.Horizontal)
+        top_split.addWidget(self._preview_2d)
+        top_split.addWidget(self._viewer)
+        top_split.setStretchFactor(0, 0)
+        top_split.setStretchFactor(1, 1)
+        remember_splitter(top_split, "recon/top")
+
+        # Movesense ECG/HR/IMU plots below, full width (hidden without sensor data).
         self._sensor_plots = SensorPlotsWidget()
         view_split = QSplitter(Qt.Orientation.Vertical)
-        view_split.addWidget(self._viewer)
+        view_split.addWidget(top_split)
         view_split.addWidget(self._sensor_plots)
         view_split.setStretchFactor(0, 3)
         view_split.setStretchFactor(1, 2)
+        view_split.setChildrenCollapsible(False)
         self._view_split = view_split
         right_layout.addWidget(view_split, 1)
 
@@ -519,6 +526,8 @@ class ReconTab(QWidget):
         splitter.addWidget(right_panel)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
+        splitter.setSizes([340, 1000])
+        remember_splitter(splitter, "recon/main")
 
         root_layout.addWidget(splitter)
 

@@ -11,6 +11,7 @@ and subscription data are routed by ref rather than by arrival order.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from collections.abc import Callable
@@ -18,6 +19,25 @@ from typing import Protocol
 
 from app.movesense import gsp
 from app.movesense.timesync import Anchor, anchor_between, clock_pair
+
+#: GSP trace (TX / RX frames, timings).  The GUI and movesense_check.py send it
+#: to ~/.config/BatPose/movesense.log via :func:`setup_log`.
+_log = logging.getLogger("app.movesense.device")
+_HEX_MAX = 48  # bytes of a frame shown in the trace
+#: how long to wait for an UNSUBSCRIBE reply (some firmware never sends one)
+UNSUBSCRIBE_WAIT_S = 0.5
+
+
+def setup_log():
+    """Write the Movesense trace to ``~/.config/BatPose/movesense.log``; returns the path."""
+    from app.logfiles import file_logger
+
+    return file_logger("app.movesense", "movesense.log")
+
+
+def _hex(data: bytes) -> str:
+    h = data[:_HEX_MAX].hex(" ")
+    return h + (f" … (+{len(data) - _HEX_MAX} B)" if len(data) > _HEX_MAX else "")
 
 
 class ConnectionLost(RuntimeError):
@@ -81,6 +101,7 @@ class BleakTransport:
                 target = device
                 found.set()
 
+        _log.info("scan: looking for '%s…%s'", gsp.NAME_PREFIX, self.serial)
         scanner = BleakScanner(detection_callback=_cb)
         await scanner.start()
         try:
@@ -94,9 +115,22 @@ class BleakTransport:
             await scanner.stop()
 
         self.name = target.name
-        self._client = BleakClient(target, disconnected_callback=lambda _c: on_disconnect())
+        _log.info("scan: found %s (%s)", target.name, target.address)
+
+        def _lost(_c) -> None:
+            _log.warning("BLE: disconnected by the sensor / OS")
+            on_disconnect()
+
+        self._client = BleakClient(target, disconnected_callback=_lost)
+        t0 = time.monotonic()
         await self._client.connect()
+        _log.info(
+            "BLE: connected in %.1f s, MTU %s",
+            time.monotonic() - t0,
+            getattr(self._client, "mtu_size", "?"),
+        )
         await self._client.start_notify(gsp.NOTIFY_UUID, lambda _s, data: on_notify(bytes(data)))
+        _log.info("BLE: notifications on %s", gsp.NOTIFY_UUID)
 
     async def write(self, data: bytes) -> None:
         await self._client.write_gatt_char(gsp.WRITE_UUID, data, response=True)
@@ -128,6 +162,7 @@ class MovesenseDevice:
         self._data: dict[int, Callable[[bytes], None]] = {}
         self._no_status: set[int] = set()
         self._subs: set[int] = set()
+        self._what: dict[int, tuple[str, float]] = {}  # ref → (operation, sent at)
         from app.movesense.stream import Reassembler
 
         self._reasm = Reassembler()  # DATA + DATA_PART2 for subscriptions
@@ -169,6 +204,7 @@ class MovesenseDevice:
 
     def _on_link_lost(self) -> None:
         was = self.connected
+        _log.warning("link lost (pending: %s)", [w for w, _t in self._what.values()])
         self.connected = False
         self._fail_pending(ConnectionLost("Bluetooth link to the sensor was lost"))
         if was and self.on_disconnect is not None:
@@ -182,20 +218,38 @@ class MovesenseDevice:
 
     def _on_notify(self, data: bytes) -> None:
         if len(data) < 2:
+            _log.debug("RX short frame: %s", _hex(data))
             return
         ref = data[1]
         try:
             note = gsp.parse_notification(data, no_status=ref in self._no_status)
-        except ValueError:
+        except ValueError as exc:
+            _log.warning("RX unparsable (%s): %s", exc, _hex(data))
             return
         if note.is_command:
             self._no_status.discard(ref)
+            what, sent = self._what.get(ref, ("?", None))
+            ms = f"{(time.monotonic() - sent) * 1000:.0f} ms" if sent else "-"
             fut = self._pending.pop(ref, None)
+            if fut is None and ref == 0:
+                # Firmware quirk (Default Firmware 1.0.1): the reply to PUT /Time
+                # comes with ref 0 instead of the request's ref.  Give it to the
+                # oldest outstanding command.
+                ref, fut = self._oldest_pending()
+                what, sent = self._what.get(ref, ("?", None))
+                ms = f"{(time.monotonic() - sent) * 1000:.0f} ms" if sent else "-"
+                if fut is not None:
+                    self._pending.pop(ref, None)
+                    _log.info("RX ref=0 reply matched to ref=%d %s", ref, what)
             if fut is not None and not fut.done():
+                _log.debug("RX ref=%d %s status=%s %s: %s", ref, what, note.status, ms, _hex(data))
                 fut.set_result(note)
+            else:
+                _log.warning("RX reply for no pending request (ref=%d): %s", ref, _hex(data))
         elif note.is_data:
             handler = self._data.get(ref)
             if handler is None:
+                _log.debug("RX data for unknown ref=%d: %s", ref, _hex(data))
                 return
             if ref in self._subs:  # subscription: join split packets first
                 for payload in self._reasm.feed(data[0], ref, note.payload):
@@ -205,6 +259,14 @@ class MovesenseDevice:
 
     # ── request plumbing ────────────────────────────────────────────────────
 
+    def _oldest_pending(self) -> tuple[int, asyncio.Future | None]:
+        """(ref, future) of the earliest-sent outstanding command, or (0, None)."""
+        refs = [r for r, f in self._pending.items() if not f.done() and r in self._what]
+        if not refs:
+            return 0, None
+        ref = min(refs, key=lambda r: self._what[r][1])
+        return ref, self._pending[ref]
+
     def _next_ref(self) -> int:
         for _ in range(255):
             self._ref = self._ref % 254 + 1  # 1..254
@@ -212,37 +274,56 @@ class MovesenseDevice:
                 return self._ref
         raise RuntimeError("no free GSP reference")
 
-    async def _request(self, build: Callable[[int], bytes], *, no_status: bool = False):
+    async def _request(
+        self, build: Callable[[int], bytes], *, no_status: bool = False, what: str = "request"
+    ):
         if not self.connected:
             raise ConnectionLost("not connected")
         ref = self._next_ref()
-        return await self._request_ref(ref, build(ref), no_status=no_status)
+        return await self._request_ref(ref, build(ref), no_status=no_status, what=what)
 
-    async def _request_ref(self, ref: int, frame: bytes, *, no_status: bool = False):
+    async def _request_ref(
+        self,
+        ref: int,
+        frame: bytes,
+        *,
+        no_status: bool = False,
+        what: str = "request",
+        timeout: float | None = None,
+    ):
         fut = self._loop.create_future()
         self._pending[ref] = fut
+        self._what[ref] = (what, time.monotonic())
         if no_status:
             self._no_status.add(ref)
         try:
+            _log.debug("TX ref=%d %s: %s", ref, what, _hex(frame))
             await self.transport.write(frame)
-            return await asyncio.wait_for(fut, self.timeout)
+            limit = self.timeout if timeout is None else timeout
+            return await asyncio.wait_for(fut, limit)
         except asyncio.TimeoutError:
-            raise TimeoutError(f"sensor did not answer within {self.timeout:.0f} s") from None
+            limit = self.timeout if timeout is None else timeout
+            _log.warning("TIMEOUT ref=%d %s after %.1f s", ref, what, limit)
+            raise TimeoutError(f"sensor did not answer '{what}' within {limit:.0f} s") from None
         finally:
             self._pending.pop(ref, None)
             self._no_status.discard(ref)
+            self._what.pop(ref, None)
 
     async def _ok(self, build: Callable[[int], bytes], what: str, ok=(gsp.STATUS_OK,)) -> bytes:
-        note = await self._request(build)
+        note = await self._request(build, what=what)
         if note.status not in ok:
+            _log.warning("%s failed: status %s", what, note.status)
             raise gsp.GspError(what, note.status)
         return note.payload
 
     # ── commands ────────────────────────────────────────────────────────────
 
     async def hello(self) -> gsp.DeviceInfo:
-        note = await self._request(gsp.cmd_hello, no_status=True)
-        return gsp.parse_hello(note.payload)
+        note = await self._request(gsp.cmd_hello, no_status=True, what="hello")
+        info = gsp.parse_hello(note.payload)
+        _log.info("hello: %s", info.as_dict())
+        return info
 
     async def get(self, path: str) -> bytes:
         return await self._ok(lambda r: gsp.cmd_get(r, path), f"GET {path}")
@@ -312,7 +393,9 @@ class MovesenseDevice:
 
     async def list_logs(self) -> tuple[list[gsp.LogEntry], bool]:
         """``(entries, more)``: one reply holds a few entries; *more* if truncated."""
-        note = await self._request(lambda r: gsp.cmd_get(r, gsp.PATH_LOGBOOK_ENTRIES))
+        note = await self._request(
+            lambda r: gsp.cmd_get(r, gsp.PATH_LOGBOOK_ENTRIES), what="list logbook"
+        )
         if note.status not in (gsp.STATUS_OK, gsp.STATUS_CONTINUE):
             raise gsp.GspError("list logbook", note.status)
         return gsp.parse_logbook_entries(note.payload), note.status == gsp.STATUS_CONTINUE
@@ -339,7 +422,9 @@ class MovesenseDevice:
         self._data[ref] = queue.put_nowait
         tmp = f"{os.fspath(out_path)}.part"
         try:
-            note = await self._request_ref(ref, gsp.cmd_fetch_log(ref, log_id))
+            note = await self._request_ref(
+                ref, gsp.cmd_fetch_log(ref, log_id), what=f"fetch log {log_id}"
+            )
             if note.status != gsp.STATUS_OK:
                 raise gsp.GspError(f"fetch log {log_id}", note.status)
             size = 0
@@ -381,7 +466,9 @@ class MovesenseDevice:
         self._data[ref] = callback
         self._subs.add(ref)
         try:
-            note = await self._request_ref(ref, gsp.cmd_subscribe(ref, path))
+            note = await self._request_ref(
+                ref, gsp.cmd_subscribe(ref, path), what=f"subscribe {path}"
+            )
             if note.status != gsp.STATUS_OK:
                 raise gsp.GspError(f"subscribe {path}", note.status)
         except BaseException:
@@ -390,12 +477,20 @@ class MovesenseDevice:
             raise
         return ref
 
-    async def unsubscribe(self, ref: int) -> None:
+    async def unsubscribe(self, ref: int, wait: float = UNSUBSCRIBE_WAIT_S) -> None:
+        """Stop a subscription.  Never blocks long: Default Firmware 1.0.1 does
+        not answer UNSUBSCRIBE at all, so a missing reply is not an error."""
+        self._data.pop(ref, None)  # drop any further data for this ref
         try:
-            if self.connected:  # the reply carries the subscription's own ref
-                note = await self._request_ref(ref, gsp.cmd_unsubscribe(ref))
+            if self.connected:
+                note = await self._request_ref(
+                    ref, gsp.cmd_unsubscribe(ref), what="unsubscribe", timeout=wait
+                )
                 if note.status != gsp.STATUS_OK:
-                    raise gsp.GspError("unsubscribe", note.status)
+                    _log.info("unsubscribe ref=%d: status %s (ignored)", ref, note.status)
+        except TimeoutError:
+            _log.info("unsubscribe ref=%d: no reply (firmware does not answer; ok)", ref)
+        except ConnectionLost:
+            pass
         finally:
-            self._data.pop(ref, None)
             self._subs.discard(ref)

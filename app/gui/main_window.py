@@ -253,6 +253,7 @@ class MainWindow(QMainWindow):
     def _on_recon_sensor_offset(self, ms: float) -> None:
         src = self._recon_tab._sensor_plots
         self._analysis_tab.sensor_plots.reload_offset(ms, src.prefix)
+        self._analysis_tab.refresh_sensor_views()
 
     def _on_analysis_sensor_offset(self, ms: float) -> None:
         src = self._analysis_tab.sensor_plots

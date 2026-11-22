@@ -1,10 +1,11 @@
 """
 Live capture tab — FLIR cameras or simulator fallback.
 
-The tab guides the user through setup:
-  Step 1 (SDK missing)    → simulator preview + installation instructions
-  Step 2 (SDK found)      → connect cameras + wiring diagram + Detect button
-  Step 3 (2+ cams found)  → assign left/right serials, pick primary, configure sync
+Left column (collapsible sections):
+  Status                  → SDK / cameras / sync + Detect cameras
+  Install Spinnaker SDK   → shown only when PySpin is missing (simulator fallback)
+  Wiring instructions     → USB + GPIO sync wiring (collapsed by default)
+  Cameras                 → left/right serials, primary, sync, fps, exposure, gain
   Streaming               → Start Preview, Start/Stop Recording
 """
 
@@ -41,6 +42,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -48,7 +50,9 @@ from PySide6.QtWidgets import (
 from app.capture.preprocess import PreprocessSettings
 
 from .board_widget import BoardConfigWidget
+from .collapsible import CollapsibleSection
 from .intrinsics_widget import IntrinsicsSourceWidget
+from .layout_state import remember_splitter
 from .movesense_panel import MovesensePanel
 from .viewer3d import COCO17_EDGES, SkeletonViewer3D
 from .workers import CaptureWorker
@@ -284,6 +288,12 @@ class CaptureTab(QWidget):
         # original; _calib_fps_active flags that a restore is pending.
         self._calib_fps_active: bool = False
         self._precalib_fps: float | None = None
+        # Frame rate the user asked for.  The spin box may show less when the
+        # cameras clamp it at the current crop; a smaller crop then restarts at
+        # this rate again instead of the old clamped one.
+        self._requested_fps: float | None = None
+        self._fps_programmatic = False
+        self._fps_limit_before_crop: float | None = None
         # True once "Run Calibration" succeeded for the CURRENT captures — the
         # close-confirmation is then skipped (the captures served their purpose).
         # Any new/cleared capture resets it.
@@ -469,7 +479,8 @@ class CaptureTab(QWidget):
         self._status_label.setText(
             "Switching to full frame…" if want == (None, None) else "Applying camera crop…"
         )
-        self._restart_stream_at_fps(self._fps_spin.value())
+        self._fps_limit_before_crop = getattr(self, "_timing_reason", (None, ""))[0]
+        self._restart_stream_at_fps(self._requested_fps or self._fps_spin.value())
 
     def _applied_crop(self, side: str):
         """Crop actually applied by the running source (snapped by the camera)."""
@@ -587,7 +598,11 @@ class CaptureTab(QWidget):
                 link_max=getattr(self._source, "link_max_fps", None),
                 remembered=remembered,
             )
-            self._fps_spin.setMaximum(max(1.0, int(limit * 10) / 10))
+            self._fps_programmatic = True  # a clamp is not a user request
+            try:
+                self._fps_spin.setMaximum(max(1.0, int(limit * 10) / 10))
+            finally:
+                self._fps_programmatic = False
             self._fps_spin.setToolTip(
                 f"Max {limit:.1f} fps — limited by {reason}."
                 + (" Lower the exposure to go faster." if reason.startswith("exposure") else "")
@@ -606,12 +621,32 @@ class CaptureTab(QWidget):
             self._settings().setValue(self._timing_key(), min(cam_max, link or cam_max))
         actual = float(getattr(src, "fps", self._fps_spin.value()) or 0.0)
         if actual and abs(actual - self._fps_spin.value()) > 0.05:
-            self._fps_spin.setValue(actual)
+            self._set_fps_display(actual)
             self._status_label.setText(
                 f"Cameras run at {actual:.1f} fps (requested rate exceeds their limit "
                 "at this crop / exposure)."
             )
         self._update_timing_limits()
+        before, self._fps_limit_before_crop = self._fps_limit_before_crop, None
+        limit = getattr(self, "_timing_reason", (None, ""))[0]
+        if before and limit and abs(limit - before) > 0.5:
+            self._status_label.setText(
+                f"Crop applied: max {limit:.0f} fps (was {before:.0f}) · "
+                f"running at {self._fps_spin.value():.1f} fps"
+            )
+
+    def _set_fps_display(self, fps: float) -> None:
+        """Show the rate the cameras really run at, keeping the requested rate."""
+        self._fps_programmatic = True
+        try:
+            self._fps_spin.setMaximum(max(self._fps_spin.maximum(), fps))
+            self._fps_spin.setValue(fps)
+        finally:
+            self._fps_programmatic = False
+
+    def _on_fps_edited(self, value: float) -> None:
+        if not self._fps_programmatic:
+            self._requested_fps = float(value)
 
     def _on_edit_frame_setup(self) -> None:
         """Grab a full-frame snapshot (restarting full-frame if needed), then edit."""
@@ -661,7 +696,9 @@ class CaptureTab(QWidget):
             "primary": "left" if self._primary_left.isChecked() else "right",
             "sync": self._sync_check.isChecked(),
             # Persist the user's real fps, not a transient calibration override.
-            "fps": self._precalib_fps if self._calib_fps_active else self._fps_spin.value(),
+            "fps": self._precalib_fps
+            if self._calib_fps_active
+            else (self._requested_fps or self._fps_spin.value()),
             "exposure_us": self._exposure_spin.value(),
             "gain_db": self._gain_spin.value(),
             "out_folder": self._out_edit.text(),
@@ -718,13 +755,13 @@ class CaptureTab(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
 
         # ── Top area: controls (left) + preview (right) ──────────────
-        main_area = QWidget()
-        main_layout = QHBoxLayout(main_area)
-        main_layout.setContentsMargins(6, 6, 6, 4)
+        main_area = QSplitter(Qt.Orientation.Horizontal)
+        main_area.setContentsMargins(6, 6, 6, 4)
+        self._main_split = main_area
 
-        # ── Left panel (controls + setup wizard) ─────────────────────
+        # ── Left panel (controls, collapsible sections) ──────────────
         ctrl = QWidget()
-        ctrl.setFixedWidth(400)
+        ctrl.setMinimumWidth(320)
         ctrl_outer = QVBoxLayout(ctrl)
         ctrl_outer.setContentsMargins(0, 0, 0, 0)
 
@@ -743,20 +780,30 @@ class CaptureTab(QWidget):
         flir_layout = QVBoxLayout(self._flir_area)
         flir_layout.setContentsMargins(0, 0, 0, 0)
 
-        # Status row
-        status_group = QGroupBox("Status")
-        status_form = QFormLayout(status_group)
+        # Status + Detect cameras
+        status_group = CollapsibleSection("Status", key="capture/status")
+        status_form = QFormLayout()
+        status_group.body_layout().addLayout(status_form)
         self._sdk_label = QLabel()
         self._cam_label = QLabel()
         self._sync_label = QLabel()
         status_form.addRow("PySpin SDK:", self._sdk_label)
         status_form.addRow("Cameras:", self._cam_label)
         status_form.addRow("Sync:", self._sync_label)
+        detect_row = QHBoxLayout()
+        self._detect_btn = QPushButton("Detect cameras")
+        self._detect_btn.clicked.connect(self._on_detect)
+        detect_row.addWidget(self._detect_btn)
+        detect_row.addStretch()
+        status_group.body_layout().addLayout(detect_row)
+        self._detect_msg = QLabel("")
+        self._detect_msg.setWordWrap(True)
+        status_group.body_layout().addWidget(self._detect_msg)
         flir_layout.addWidget(status_group)
 
-        # ── Step 1: SDK not installed ────────────────────────────────
-        self._step1 = QGroupBox("Step 1 — Install Spinnaker SDK")
-        step1_layout = QVBoxLayout(self._step1)
+        # ── SDK not installed ────────────────────────────────────────
+        self._step1 = CollapsibleSection("Install Spinnaker SDK", key="capture/install_sdk")
+        step1_layout = self._step1.body_layout()
         step1_text = QLabel(
             "<b>The PySpin (Spinnaker) SDK is not installed.</b><br><br>"
             "<b>⚠ Do NOT use <tt>pip install spinnaker-python</tt></b> — "
@@ -769,12 +816,11 @@ class CaptureTab(QWidget):
             "&nbsp;&nbsp;• <b>Spinnaker SDK</b> — C++ runtime and USB drivers<br>"
             "&nbsp;&nbsp;• <b>PySpin</b> — the Python wheel "
             "(listed separately; look for 'PySpin', not 'spinnaker_python')<br><br>"
-            "4. <b>Python version note:</b> PySpin for Windows currently supports "
-            "only up to <b>Python 3.10</b>. Run <tt>python --version</tt> to check.<br>"
-            "&nbsp;&nbsp;If you are on Python 3.11/3.12, create a 3.10 environment:<br>"
-            "&nbsp;&nbsp;<tt>uv venv .venv --python 3.10</tt><br><br>"
+            "4. <b>Python version:</b> BatPose uses Python 3.12 — pick the "
+            "<tt>cp312</tt> wheel and put it in <tt>external/</tt>.<br><br>"
             "5. Install the SDK runtime first, then the wheel:<br>"
-            "&nbsp;&nbsp;<tt>pip install spinnaker_python-4.x.x.x-cp310-...-win_amd64.whl</tt><br><br>"
+            "&nbsp;&nbsp;<tt>uv pip install external/spinnaker_python-*-cp312-*.whl</tt><br>"
+            "&nbsp;&nbsp;Later syncs: <tt>uv sync --inexact</tt> keeps it installed.<br><br>"
             "6. Restart BatPose<br><br>"
             "<i>Until then, Start Preview uses a synthetic stereo simulator so "
             "recording and UI workflows remain testable.</i>"
@@ -784,9 +830,11 @@ class CaptureTab(QWidget):
         step1_layout.addWidget(step1_text)
         flir_layout.addWidget(self._step1)
 
-        # ── Step 2: SDK found — connect & detect ─────────────────────
-        self._step2 = QGroupBox("Step 2 — Connect cameras")
-        step2_layout = QVBoxLayout(self._step2)
+        # ── Wiring instructions (collapsed by default) ───────────────
+        self._step2 = CollapsibleSection(
+            "Wiring instructions", key="capture/instructions", expanded=False
+        )
+        step2_layout = self._step2.body_layout()
         step2_text = QLabel(
             "Connect both BlackflyS cameras via <b>USB 3.0</b>, then click "
             "<i>Detect cameras</i>.<br><br>"
@@ -806,22 +854,12 @@ class CaptureTab(QWidget):
         step2_text.setWordWrap(True)
         step2_text.setTextFormat(Qt.TextFormat.RichText)
         step2_layout.addWidget(step2_text)
-
-        detect_row = QHBoxLayout()
-        self._detect_btn = QPushButton("Detect cameras")
-        self._detect_btn.clicked.connect(self._on_detect)
-        detect_row.addWidget(self._detect_btn)
-        detect_row.addStretch()
-        step2_layout.addLayout(detect_row)
-
-        self._detect_msg = QLabel("")
-        self._detect_msg.setWordWrap(True)
-        step2_layout.addWidget(self._detect_msg)
         flir_layout.addWidget(self._step2)
 
-        # ── Step 3: Assign roles + configure ─────────────────────────
-        self._step3 = QGroupBox("Step 3 — Assign roles and configure")
-        step3_form = QFormLayout(self._step3)
+        # ── Cameras: roles + timing ──────────────────────────────────
+        self._step3 = CollapsibleSection("Cameras", key="capture/cameras")
+        step3_form = QFormLayout()
+        self._step3.body_layout().addLayout(step3_form)
 
         self._left_combo = QComboBox()
         self._right_combo = QComboBox()
@@ -857,6 +895,7 @@ class CaptureTab(QWidget):
         self._exposure_spin.setSuffix(" µs")
         step3_form.addRow("Exposure:", self._exposure_spin)
         # Frame rate and exposure cap each other (exposure ≤ 95 % of the period).
+        self._fps_spin.valueChanged.connect(self._on_fps_edited)
         self._fps_spin.valueChanged.connect(self._update_timing_limits)
         self._exposure_spin.valueChanged.connect(self._update_timing_limits)
 
@@ -877,8 +916,9 @@ class CaptureTab(QWidget):
         ctrl_layout.addWidget(self._flir_area)
 
         # ── Output ───────────────────────────────────────────────────
-        out_group = QGroupBox("Recording output")
-        out_form = QFormLayout(out_group)
+        out_group = CollapsibleSection("Recording output", key="capture/output")
+        out_form = QFormLayout()
+        out_group.body_layout().addLayout(out_form)
         self._out_edit = QLineEdit("capture")
         btn_out = QPushButton("Browse…")
         btn_out.setFixedWidth(70)
@@ -900,11 +940,17 @@ class CaptureTab(QWidget):
         # Movesense sensor: onboard log started together with the recording.
         self._movesense = MovesensePanel()
         self._movesense.folder_provider = self._capture_out_folder
-        ctrl_layout.addWidget(self._movesense)
+        self._movesense.setTitle("")
+        self._movesense.setFlat(True)
+        ms_section = CollapsibleSection("Movesense sensor", key="capture/movesense")
+        ms_section.set_content(self._movesense)
+        ctrl_layout.addWidget(ms_section)
+        self._ms_section = ms_section
+        self._movesense.sensor_state_changed.connect(self._on_sensor_state)
 
         # Camera crop (sensor ROI) + detection masks, edited on a live snapshot.
-        frame_group = QGroupBox("Frame setup (camera crop)")
-        frame_v = QVBoxLayout(frame_group)
+        frame_group = CollapsibleSection("Frame setup (camera crop)", key="capture/frame_setup")
+        frame_v = frame_group.body_layout()
         self._frame_setup_label = QLabel("Full sensor · no masks")
         self._frame_setup_label.setWordWrap(True)
         self._frame_setup_label.setStyleSheet("color: #888; font-size: 10px;")
@@ -975,7 +1021,7 @@ class CaptureTab(QWidget):
         stream_layout.addWidget(self._status_label)
         ctrl_outer.addWidget(stream_widget)
 
-        main_layout.addWidget(ctrl)
+        main_area.addWidget(ctrl)
 
         # ── Right panel: live preview ─────────────────────────────────
         right = QWidget()
@@ -1033,13 +1079,26 @@ class CaptureTab(QWidget):
         self._drop_label.setMinimumWidth(40)
         sync_row.addWidget(self._drop_label)
         sync_row.addStretch()
+        # Movesense state next to the video REC indicator (visible even when the
+        # Movesense section is collapsed).
+        self._sensor_status = QLabel("")
+        self._sensor_status.setStyleSheet("font-weight:bold;")
+        sync_row.addWidget(self._sensor_status)
         self._rec_status = QLabel("")
         self._rec_status.setStyleSheet("color:#e74c3c; font-weight:bold;")
         sync_row.addWidget(self._rec_status)
         right_layout.addLayout(sync_row)
 
-        main_layout.addWidget(right, 1)
-        root.addWidget(main_area, 1)
+        main_area.addWidget(right)
+        main_area.setStretchFactor(0, 0)
+        main_area.setStretchFactor(1, 1)
+        main_area.setSizes([460, 1000])
+        remember_splitter(main_area, "capture/main")
+
+        # Vertical splitter: camera area above, calibration / pose panels below.
+        self._vsplit = QSplitter(Qt.Orientation.Vertical)
+        self._vsplit.addWidget(main_area)
+        root.addWidget(self._vsplit, 1)
 
         # ── Calibration panel (full width, bottom, hidden by default) ─────
         self._calib_panel = QFrame()
@@ -1280,7 +1339,7 @@ class CaptureTab(QWidget):
         cols.addWidget(cap_col, 1)
         panel_v.addLayout(cols)
 
-        root.addWidget(self._calib_panel)
+        self._vsplit.addWidget(self._calib_panel)
 
         # ── Live Pose Tracking panel (parallel to calibration panel) ────────
         self._setup_pose_panel(root)
@@ -1394,7 +1453,9 @@ class CaptureTab(QWidget):
         # see self._preview_3d.  Showing it twice would be wasteful.)
 
         panel_v.addLayout(cols)
-        root.addWidget(self._pose_panel)
+        self._vsplit.addWidget(self._pose_panel)
+        self._vsplit.setStretchFactor(0, 1)
+        self._vsplit.setChildrenCollapsible(False)
 
     # ------------------------------------------------------------------
     # State management
@@ -1431,7 +1492,8 @@ class CaptureTab(QWidget):
         else:
             self._sync_label.setText(_status_html("software sync only", "#e67e22"))
 
-        # Show/hide steps
+        # Show/hide sections
+        self._detect_btn.setVisible(_PYSPIN_AVAILABLE)
         self._step1.setVisible(not _PYSPIN_AVAILABLE)
         self._step2.setVisible(_PYSPIN_AVAILABLE)
         self._step3.setVisible((not _PYSPIN_AVAILABLE) or n >= 2)
@@ -1604,6 +1666,7 @@ class CaptureTab(QWidget):
         old.deleteLater()
 
         self._sync_history.clear()
+        self._fps_spin.setMaximum(max(self._fps_spin.maximum(), new_fps))
         self._fps_spin.setValue(new_fps)
         try:
             source = self._build_source()
@@ -1625,6 +1688,29 @@ class CaptureTab(QWidget):
                 self._movesense.video_stopped()
             self._worker.cancel()
 
+    def _on_sensor_state(self, state: str, label: str) -> None:
+        color = {
+            "starting": "#e67e22",
+            "logging": "#27ae60",
+            "streaming": "#27ae60",
+            "stopped": "#2980b9",
+            "failed": "#e74c3c",
+        }.get(state, "#888")
+        self._sensor_status.setStyleSheet(f"font-weight:bold; color:{color};")
+        self._sensor_status.setText(f"{label}  " if label else "")
+        title = "Movesense sensor"
+        self._ms_section.setTitle(f"{title} — {label}" if label else title)
+
+    def _begin_video(self, out_folder: str, prefix: str) -> None:
+        out_l = str(Path(out_folder) / f"{prefix}_left.avi")
+        out_r = str(Path(out_folder) / f"{prefix}_right.avi")
+        self._worker.begin_recording(out_l, out_r)
+        self._is_recording = True
+        self._record_btn.setEnabled(True)
+        self._record_btn.setChecked(True)
+        self._record_btn.setText("Stop Recording")
+        self._rec_status.setText("● REC")
+
     def _on_record_toggle(self, checked: bool) -> None:
         if self._worker is None:
             return
@@ -1634,14 +1720,34 @@ class CaptureTab(QWidget):
             # overwrite each other: YYYYMMDD_HHMMSS_{left,right,timestamps}.
             prefix = self._prefix_edit.text().strip() or datetime.now().strftime("%Y%m%d_%H%M%S")
             Path(out_folder).mkdir(parents=True, exist_ok=True)
-            out_l = str(Path(out_folder) / f"{prefix}_left.avi")
-            out_r = str(Path(out_folder) / f"{prefix}_right.avi")
-            self._worker.begin_recording(out_l, out_r)
-            self._is_recording = True
+            if self._movesense.wait_for_sensor():
+                # Start the video only once the sensor confirms it is logging.
+                self._record_btn.setEnabled(False)
+                self._record_btn.setText("Waiting for sensor…")
+
+                def started() -> None:
+                    if self._worker is None:  # preview stopped meanwhile
+                        self._movesense.video_stopped()
+                        self._record_btn.setChecked(False)
+                        self._record_btn.setText("Start Recording")
+                        return
+                    self._begin_video(out_folder, prefix)
+
+                def failed(reason: str) -> None:
+                    self._movesense.video_stopped()
+                    self._record_btn.setEnabled(self._worker is not None)
+                    self._record_btn.setChecked(False)
+                    self._record_btn.setText("Start Recording")
+                    self._rec_status.setText("Video not started: the sensor did not start")
+                    self._status_label.setText(f"Sensor failed to start: {reason}")
+
+                self._movesense.start_for_recording(
+                    out_folder, prefix, on_started=started, on_failed=failed
+                )
+                return
+            self._begin_video(out_folder, prefix)
             # Start the Movesense onboard log with the video (if enabled).
             self._movesense.start_for_recording(out_folder, prefix)
-            self._record_btn.setText("Stop Recording")
-            self._rec_status.setText("● REC")
         else:
             self._worker.end_recording()
             self._is_recording = False
@@ -3405,7 +3511,7 @@ class CaptureTab(QWidget):
                 self,
                 "Same serial for both cameras",
                 "Left and right cameras have the same serial number. "
-                "Select different cameras in Step 3.",
+                "Select different cameras under Cameras.",
             )
             return None
         from app.capture.flir import FlirCapture

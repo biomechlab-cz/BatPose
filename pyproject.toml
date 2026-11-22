@@ -29,11 +29,12 @@ rtmpose = [
     "rtmlib>=0.0.5",
     "onnxruntime>=1.16",
 ]
-# Movesense Flash over BLE (GATT SensorData Protocol).  Decoding downloaded
-# .sbem logs additionally needs Movesense's sbem-tools (not on PyPI, licence
-# unclear, so not listed):  uv pip install "git+https://bitbucket.org/movesense/sbem-tools.git"
+# Movesense Flash over BLE (GATT SensorData Protocol) + decoding of downloaded
+# .sbem logs with Movesense's sbem-tools (MIT; not on PyPI, so it comes from git,
+# pinned in [tool.uv.sources]).  Install: uv sync --inexact --extra movesense
 movesense = [
     "bleak>=1.1",
+    "sbem-tools>=0.1.2",
 ]
 dev = [
     "ruff>=0.3",
@@ -53,6 +54,10 @@ dev = [
 # `uv run` never removes it.  (The PyPI package named "PySpin" is an unrelated
 # terminal-spinner library — never `pip install PySpin`.)
 # The app degrades gracefully to the video-simulator source when PySpin is absent.
+
+[tool.uv.sources]
+# Not on PyPI.  Pinned to a commit so the lock is reproducible; bump `rev` to update.
+sbem-tools = { git = "https://bitbucket.org/movesense/sbem-tools.git", rev = "0dad8d899debeabff7ebeac88ee47ebefacda6a9" }
 
 [project.scripts]
 batpose-gui     = "app.gui.__main__:main"

@@ -61,10 +61,10 @@ def test_connect_then_record_cycle(panel, tmp_path):
     panel.start_for_recording(str(tmp_path), "rec1")
     assert panel.session.state == State.LOGGING
     assert sim.get_sensor("SIM42").dl_state == gsp.DLState.LOGGING
-    assert not panel._stop_btn.isEnabled()  # video still running
+    assert not panel._main_btn.isEnabled()  # video still running
 
     panel.video_stopped()
-    assert panel._stop_btn.isEnabled()
+    assert panel._main_btn.isEnabled() and panel._main_btn.text() == "Stop sensor log"
     assert "still logging" in panel._status_label.text()
 
     got = []
@@ -111,7 +111,7 @@ def test_pending_log_is_picked_up(qtbot, panel, tmp_path):
     qtbot.addWidget(p2)
     p2.set_folder(str(tmp_path))
     assert p2.session is not None and p2.session.state == State.LOGGING
-    assert p2._stop_btn.isEnabled()
+    assert p2._main_btn.isEnabled()
     p2._on_stop_download()
     assert p2.session.state == State.DOWNLOADED
     p2.shutdown()
@@ -131,25 +131,33 @@ def test_erase_asks_first(panel):
 
 def test_sensor_only_cycle(panel, tmp_path):
     panel.folder_provider = lambda: str(tmp_path / "cap")
-    assert panel._sensor_only_btn.isEnabled()
-    panel.start_sensor_only()
+    assert panel._main_btn.isEnabled() and panel._main_btn.text() == "Start sensor log"
+    panel._main_btn.click()
     s = panel.session
     assert s is not None and s.state == State.LOGGING and s.record.sensor_only
     assert s.record.prefix.startswith("ms_")
     assert "Sensor-only" in panel._status_label.text()
-    assert panel._stop_btn.isEnabled() and not panel._sensor_only_btn.isEnabled()
+    assert panel._main_btn.isEnabled() and panel._main_btn.text() == "Stop sensor log"
+    assert not panel._download_btn.isEnabled()  # nothing stopped yet
+    panel._main_btn.click()  # stop only: the log stays on the sensor
+    assert s.state == State.STOPPED
+    assert panel._main_btn.text() == "Start sensor log"
+    assert panel._download_btn.isEnabled() and "Download" in panel._status_label.text()
     got = []
     panel.downloaded.connect(got.append)
-    panel._on_stop_download()
+    panel._ask_download_prefix = lambda default: default
+    panel._download_btn.click()
     assert s.state == State.DOWNLOADED
     assert got == [s.sidecar] and s.folder == str(tmp_path / "cap")
+    assert str(tmp_path / "cap") in panel._saved_label.text()
+    assert "Open folder" in panel._saved_label.text()
     assert (tmp_path / "cap" / f"{s.record.prefix}_movesense.npz").exists()
 
 
 def test_sensor_only_disabled_while_video_runs(panel, tmp_path):
     panel._with_video_check.setChecked(False)
     panel.start_for_recording(str(tmp_path), "vid")
-    assert not panel._sensor_only_btn.isEnabled()
+    assert not panel._main_btn.isEnabled()
     panel.start_sensor_only()
     assert panel.session is None
 
@@ -189,26 +197,36 @@ def _pump_ble(panel, seconds: float) -> None:
     panel._runner.run_blocking(asyncio.sleep(seconds))
 
 
-def test_stream_mode_enabled_and_needs_connection(panel, tmp_path):
+def test_stream_start_connects_by_itself(panel, tmp_path):
+    panel.folder_provider = lambda: str(tmp_path)
     assert panel._stream_radio.isEnabled()
     panel._stream_radio.setChecked(True)
-    assert panel._live_btn.isVisibleTo(panel)
-    assert not panel._sensor_only_btn.isEnabled()  # stream needs Connect first
-    panel.start_for_recording(str(tmp_path), "vid")
-    assert panel.session is None and "Connect" in panel._status_label.text()
+    assert panel._main_btn.isEnabled() and panel._main_btn.text() == "Start sensor stream"
+    assert panel._held() is None
+    panel._main_btn.click()
+    assert panel.session.record.mode == "stream" and panel.session.state == State.LOGGING
+    assert panel._held() is not None
+    assert panel._main_btn.text() == "Stop stream"
+    _pump_ble(panel, 0.4)
+    assert "ecg" in panel._live_view.stats_text()
+    panel._main_btn.click()
+    assert panel.session.state == State.DOWNLOADED
+    assert panel._main_btn.text() == "Start sensor stream"
 
 
-def test_live_view_check_only(panel):
+def test_stream_stop_does_not_hang_without_unsubscribe_reply(panel, tmp_path):
+    """Default Firmware 1.0.1 never answers UNSUBSCRIBE: stopping must still be quick."""
+    import time
+
+    panel.folder_provider = lambda: str(tmp_path)
     panel._stream_radio.setChecked(True)
-    panel._on_connect_clicked()
-    assert panel._live_btn.isEnabled()
-    panel._on_live_clicked()
-    assert panel._live_rec is not None and panel._live_view.isVisibleTo(panel)
-    _pump_ble(panel, 0.6)
-    panel._live_view.refresh()
-    assert "ecg" in panel._live_view.stats_text() and "Hz" in panel._live_view.stats_text()
-    panel._on_live_clicked()
-    assert panel._live_rec is None and not panel._live_view.isVisibleTo(panel)
+    panel._main_btn.click()
+    sensor = sim.get_sensor("SIM42")
+    sensor.answer_unsubscribe = False
+    t0 = time.monotonic()
+    panel._main_btn.click()
+    assert panel.session.state == State.DOWNLOADED
+    assert time.monotonic() - t0 < 3.0  # 3 channels × 0.5 s wait, not 3 × timeout
 
 
 def test_sensor_only_stream_is_saved(panel, tmp_path):
@@ -221,7 +239,7 @@ def test_sensor_only_stream_is_saved(panel, tmp_path):
     panel.start_sensor_only()
     s = panel.session
     assert s is not None and s.record.mode == "stream" and s.state == State.LOGGING
-    assert "Stop stream" in panel._stop_btn.text() and panel._stop_btn.isEnabled()
+    assert panel._main_btn.text() == "Stop stream" and panel._main_btn.isEnabled()
     _pump_ble(panel, 0.8)
     got = []
     panel.downloaded.connect(got.append)
@@ -260,6 +278,7 @@ def test_capture_tab_record_toggle_drives_panel(qtbot, tmp_path):
     tab = CaptureTab()
     qtbot.addWidget(tab)
     tab._movesense = MagicMock()
+    tab._movesense.wait_for_sensor.return_value = False
     tab._worker = MagicMock()
     tab._out_edit.setText(str(tmp_path))
     tab._prefix_edit.setText("take1")
@@ -267,3 +286,186 @@ def test_capture_tab_record_toggle_drives_panel(qtbot, tmp_path):
     tab._movesense.start_for_recording.assert_called_once_with(str(tmp_path), "take1")
     tab._on_record_toggle(False)
     tab._movesense.video_stopped.assert_called_once()
+
+
+# ── scan ────────────────────────────────────────────────────────────────────
+
+
+def test_scan_with_simulator_lists_sensors(panel):
+    panel._serial_edit.setText("SIM")
+    assert panel._scan_btn.isEnabled()
+    panel._on_scan()
+    menu = panel._scan_menu
+    assert menu is not None and len(menu.actions()) == 2
+    assert "SIM000001" in menu.actions()[0].text()  # strongest first
+    menu.actions()[1].trigger()
+    assert panel.serial() == "SIM000002"
+
+
+def test_scan_single_result_fills_serial(qtbot):
+    async def one(_sim):
+        return [("Movesense 233830000123", "AA:BB", -60)]
+
+    p = MovesensePanel(runner=SyncRunner(), connect=_connect, scan=one)
+    qtbot.addWidget(p)
+    p._serial_edit.setText("SIM")
+    p._on_scan()
+    assert p.serial() == "233830000123" and p._scan_menu is None
+    p.shutdown()
+
+
+def test_scan_nothing_found_explains(panel):
+    panel.show_scan_results([])
+    assert "No Movesense sensor found" in panel._status_label.text()
+
+
+def test_scan_disabled_while_connected(panel):
+    panel._on_connect_clicked()
+    assert not panel._scan_btn.isEnabled()
+
+
+def test_errors_point_to_the_trace_log(panel):
+    panel._fail("Connect failed")(TimeoutError("sensor did not answer 'hello' within 2 s"))
+    text = panel._status_label.text()
+    assert "'hello'" in text and "movesense.log" in text
+
+
+# ── live chart window ───────────────────────────────────────────────────────
+
+
+def test_stream_opens_chart_window(panel, tmp_path):
+    panel.folder_provider = lambda: str(tmp_path)
+    panel._stream_radio.setChecked(True)
+    panel.start_sensor_only()
+    win = panel._live_window
+    assert win is not None and win.isVisible()
+    assert win.view.plot_keys() == ["ecg", "acc", "gyro", "hr"]
+    _pump_ble(panel, 0.6)
+    win.view.refresh()
+    x, y = win.view.curve_data("ecg")[0]
+    assert len(x) > 20 and x.max() <= 0.0  # last seconds, newest at 0
+    acc = win.view.curve_data("acc")
+    assert len(acc) == 4 and len(acc[3][0]) > 2  # x, y, z, |acc|
+    win.view._window_combo.setCurrentText("30 s")
+    assert win.view.window_s == 30.0
+    panel._on_stop_download()
+    assert not win.isVisible()
+
+
+def test_stream_recording_keeps_running_when_chart_closed(panel, tmp_path):
+    panel.folder_provider = lambda: str(tmp_path)
+    panel._stream_radio.setChecked(True)
+    panel._on_connect_clicked()
+    panel.start_sensor_only()
+    win = panel._live_window
+    assert win.isVisible()
+    win.close()
+    assert panel.session.state == State.LOGGING  # still streaming
+    panel._live_view.open_requested.emit()  # "Chart…" reopens it
+    assert win.isVisible() and win.view.recorder is not None
+    panel._on_stop_download()
+    assert panel.session.state == State.DOWNLOADED and not win.isVisible()
+
+
+# ── stop / download separated, sensor state, wait for the sensor ────────────
+
+
+def test_no_erase_after_checkbox(panel):
+    assert not hasattr(panel, "_erase_after_check")
+
+
+def test_download_defaults_to_video_name_and_can_be_renamed(panel, tmp_path):
+    panel.start_for_recording(str(tmp_path), "take7")
+    panel.video_stopped()
+    panel._main_btn.click()  # stop
+    seen = []
+
+    def ask(default):
+        seen.append(default)
+        return str(tmp_path / "other" / "renamed")
+
+    panel._ask_download_prefix = ask
+    panel._on_download()
+    assert seen == [str(tmp_path / "take7")]  # default = the video's folder + name
+    s = panel.session
+    assert s.state == State.DOWNLOADED and s.record.prefix == "renamed"
+    assert (tmp_path / "other" / "renamed_movesense.json").exists()
+    assert not (tmp_path / "take7_movesense.json").exists()
+    assert (tmp_path / "other" / "renamed_movesense_log1.json").exists()
+
+
+def test_download_cancel_keeps_log_on_sensor(panel, tmp_path):
+    panel.folder_provider = lambda: str(tmp_path)
+    panel.start_sensor_only()
+    panel._main_btn.click()
+    panel._ask_download_prefix = lambda default: None
+    panel._on_download()
+    assert panel.session.state == State.STOPPED and panel._download_btn.isEnabled()
+
+
+def test_sensor_state_signal(panel, tmp_path):
+    states = []
+    panel.sensor_state_changed.connect(lambda st, _label: states.append(st))
+    panel.folder_provider = lambda: str(tmp_path)
+    panel.start_sensor_only()
+    assert "logging" in states and "sensor logging" in panel._state_label.text()
+    panel._main_btn.click()
+    assert states[-1] == "stopped"
+
+
+def test_sensor_failure_state(panel, tmp_path):
+    sim.get_sensor("SIM42").in_range = False
+    panel.folder_provider = lambda: str(tmp_path)
+    panel.start_sensor_only()
+    assert panel.sensor_state()[0] == "failed"
+    assert "NOT" in panel._state_label.text()
+
+
+def _capture_with_panel(qtbot, tmp_path, wait: bool):
+    tab = CaptureTab()
+    qtbot.addWidget(tab)
+    panel = MovesensePanel(runner=SyncRunner(), connect=_connect)
+    panel.sensor_state_changed.connect(tab._on_sensor_state)
+    tab._movesense = panel
+    panel._serial_edit.setText("SIM42")
+    panel._wait_check.setChecked(wait)
+    tab._worker = MagicMock()
+    tab._out_edit.setText(str(tmp_path))
+    tab._prefix_edit.setText("take9")
+    return tab, panel
+
+
+def test_video_waits_for_sensor(qtbot, tmp_path):
+    tab, panel = _capture_with_panel(qtbot, tmp_path, wait=True)
+    assert panel.wait_for_sensor()
+    tab._record_btn.setChecked(True)
+    tab._on_record_toggle(True)
+    # SyncRunner: the sensor confirmed logging before the video was started
+    assert panel.session.state == State.LOGGING
+    tab._worker.begin_recording.assert_called_once()
+    assert tab._is_recording and tab._record_btn.text() == "Stop Recording"
+    assert "sensor logging" in tab._sensor_status.text()
+    assert "sensor logging" in tab._ms_section.title()
+    tab._on_record_toggle(False)
+    panel.shutdown()
+
+
+def test_video_not_started_when_sensor_fails(qtbot, tmp_path):
+    tab, panel = _capture_with_panel(qtbot, tmp_path, wait=True)
+    sim.get_sensor("SIM42").in_range = False
+    tab._record_btn.setChecked(True)
+    tab._on_record_toggle(True)
+    tab._worker.begin_recording.assert_not_called()
+    assert not tab._is_recording and not tab._record_btn.isChecked()
+    assert "Video not started" in tab._rec_status.text()
+    assert "NOT" in tab._sensor_status.text()
+    panel.shutdown()
+
+
+def test_video_starts_immediately_without_wait(qtbot, tmp_path):
+    tab, panel = _capture_with_panel(qtbot, tmp_path, wait=False)
+    sim.get_sensor("SIM42").in_range = False
+    tab._on_record_toggle(True)
+    tab._worker.begin_recording.assert_called_once()  # regardless of the sensor
+    assert tab._is_recording
+    panel.shutdown()

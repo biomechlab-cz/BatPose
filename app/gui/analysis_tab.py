@@ -70,11 +70,12 @@ from app.biomech import (
     compute_joint_angles,
     compute_symmetry_index,
 )
+from app.gui.layout_state import remember_splitter
 from app.gui.pose2d_preview import Pose2DPreview, derive_pose2d_paths
 from app.gui.sensor_plots import SensorPlotsWidget
 from app.gui.viewer3d import SkeletonViewer3D
+from app.movesense.stats import OVERLAY_CHANNELS, channel_series, sensor_stats
 from app.movesense.stats import ROWS as SENSOR_ROWS
-from app.movesense.stats import sensor_stats
 
 
 def app_settings() -> QSettings:
@@ -119,6 +120,30 @@ _SET_COLORS: dict[str, list[tuple[int, int, int]]] = {
         (150, 150, 150),
     ],
 }
+
+
+#: Overlay curve colours (sensor channels on the angle chart's right axis).
+_OVERLAY_COLORS = {
+    "hr": (255, 99, 132),
+    "acc": (240, 240, 240),
+    "gyro": (255, 205, 86),
+    "ecg": (46, 204, 113),
+}
+
+
+def _setting_list(key: str, default: list[str]) -> list[str]:
+    """String list from settings; QSettings returns str / None for 0-1 items."""
+    raw = app_settings().value(key, None)
+    if raw is None:
+        return list(default)
+    if isinstance(raw, str):
+        return [raw] if raw else []
+    return [str(x) for x in raw]
+
+
+def _default_off(names: list[str]) -> list[str]:
+    """Angles unchecked until the user changes the selection (abduction)."""
+    return [n for n in names if "Abduction" in n]
 
 
 def _curve_color(convention: str, k: int) -> tuple[int, int, int]:
@@ -450,6 +475,7 @@ class AnalysisTab(QWidget):
             sp.clear_region()
         sp.set_frame(self._slider.value())
         self._refresh_sensor_stats()
+        self._redraw_overlay()
         return msg
 
     def open_sensor_recording(self, prefix: str) -> str | None:
@@ -461,6 +487,7 @@ class AnalysisTab(QWidget):
         sp.region_select = True
         sp.clear_region()
         self._refresh_sensor_stats()
+        self._redraw_overlay()
         self._stats_tabs.setCurrentIndex(self._sensor_tab_index)
         self._set_status(
             (msg or f"No Movesense data for {Path(prefix).name}")
@@ -501,6 +528,14 @@ class AnalysisTab(QWidget):
         # the region was moved on the sensor plots: mirror it to the angle plot
         self._roi_region.setRegion((lo, hi))
         self._roi_region.setVisible(True)
+
+    def _on_sensor_offset(self, _ms: float = 0.0) -> None:
+        self.refresh_sensor_views()
+
+    def refresh_sensor_views(self) -> None:
+        """Sensor data or offset changed elsewhere: update stats + overlay."""
+        self._refresh_sensor_stats()
+        self._redraw_overlay()
 
     def _refresh_sensor_stats(self) -> None:
         sp = self._sensor_plots
@@ -543,6 +578,8 @@ class AnalysisTab(QWidget):
         splitter.addWidget(self._build_right_panel())
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
+        splitter.setSizes([370, 1000])
+        remember_splitter(splitter, "analysis/main")
         root.addWidget(splitter)
         self._rebuild_angle_widgets()
 
@@ -552,7 +589,7 @@ class AnalysisTab(QWidget):
 
     def _build_left_panel(self) -> QWidget:
         panel = QWidget()
-        panel.setFixedWidth(370)
+        panel.setMinimumWidth(280)
 
         outer = QVBoxLayout(panel)
         outer.setContentsMargins(4, 4, 4, 4)
@@ -577,10 +614,44 @@ class AnalysisTab(QWidget):
 
         # ── Angles checkboxes (rebuilt per convention) ────────────────
         sel_group = QGroupBox("Angles")
-        self._angles_layout = QGridLayout(sel_group)
+        sel_v = QVBoxLayout(sel_group)
+        sel_v.setSpacing(2)
+        head = QHBoxLayout()
+        for text, on in (("All", True), ("None", False)):
+            b = QPushButton(text)
+            b.setFixedWidth(50)
+            b.clicked.connect(lambda _c=False, on=on: self._set_all_angles(on))
+            head.addWidget(b)
+        head.addStretch()
+        sel_v.addLayout(head)
+        self._angles_layout = QGridLayout()
         self._angles_layout.setSpacing(2)
+        sel_v.addLayout(self._angles_layout)
         self._angle_checks: list[QCheckBox] = []
+        self._rebuilding = False
         outer.addWidget(sel_group)
+
+        # ── Sensor channels overlaid on the angle chart (right axis) ──
+        self._overlay_group = QGroupBox("Sensor overlay (right axis)")
+        ov = QHBoxLayout(self._overlay_group)
+        ov.setSpacing(6)
+        on = set(_setting_list("analysis/sensor_overlay", ["hr", "acc"]))
+        self._overlay_checks: dict[str, QCheckBox] = {}
+        for kind, label, _unit in OVERLAY_CHANNELS:
+            cb = QCheckBox(label)
+            cb.setChecked(kind in on)
+            r, g, b = _OVERLAY_COLORS[kind]
+            cb.setStyleSheet(f"QCheckBox {{ color: rgb({r},{g},{b}); font-size: 11px; }}")
+            cb.toggled.connect(self._on_overlay_toggled)
+            ov.addWidget(cb)
+            self._overlay_checks[kind] = cb
+        ov.addStretch()
+        self._overlay_group.setToolTip(
+            "Movesense channels drawn on the angle chart (right axis).\n"
+            "Click a legend entry to hide / show a curve."
+        )
+        self._overlay_group.setVisible(False)
+        outer.addWidget(self._overlay_group)
 
         # ── Person selector ───────────────────────────────────────────
         p_row = QHBoxLayout()
@@ -773,28 +844,38 @@ class AnalysisTab(QWidget):
     def _rebuild_angle_widgets(self) -> None:
         """(Re)create checkboxes, curves and table rows for the active convention."""
         defs = self._defs()
-        previously_off = {cb.text() for cb in self._angle_checks if not cb.isChecked()}
-        for cb in self._angle_checks:
-            self._angles_layout.removeWidget(cb)
-            cb.deleteLater()
-        self._angle_checks = []
-        for k, adef in enumerate(defs):
-            cb = QCheckBox(adef.name)
-            cb.setChecked(adef.name not in previously_off)
-            cb.toggled.connect(self._on_angle_toggled)
-            r, g, b = _curve_color(self._convention, k)
-            cb.setStyleSheet(f"QCheckBox {{ color: rgb({r},{g},{b}); font-size: 11px; }}")
-            self._angles_layout.addWidget(cb, k // 2, k % 2)
-            self._angle_checks.append(cb)
+        names = [a.name for a in defs]
+        conv = self._convention
+        off = set(_setting_list(f"analysis/angles_off/{conv}", _default_off(names)))
+        hidden = set(_setting_list(f"analysis/legend_hidden/{conv}", []))
+        self._rebuilding = True
+        try:
+            for cb in self._angle_checks:
+                self._angles_layout.removeWidget(cb)
+                cb.deleteLater()
+            self._angle_checks = []
+            for k, adef in enumerate(defs):
+                cb = QCheckBox(adef.name)
+                cb.setChecked(adef.name not in off)
+                cb.toggled.connect(self._on_angle_toggled)
+                r, g, b = _curve_color(conv, k)
+                cb.setStyleSheet(f"QCheckBox {{ color: rgb({r},{g},{b}); font-size: 11px; }}")
+                self._angles_layout.addWidget(cb, k // 2, k % 2)
+                self._angle_checks.append(cb)
 
-        for curve in getattr(self, "_curves", []):
-            self._plot_widget.removeItem(curve)
-        self._curves = []
-        for k, adef in enumerate(defs):
-            r, g, b = _curve_color(self._convention, k)
-            pen = pg.mkPen(color=QColor(r, g, b), width=1.5)
-            self._curves.append(self._plot_widget.plot(name=adef.name, pen=pen))
-        lo, hi = angle_set(self._convention).y_range
+            for curve in getattr(self, "_curves", []):
+                self._plot_widget.removeItem(curve)
+            self._curves = []
+            for k, adef in enumerate(defs):
+                r, g, b = _curve_color(conv, k)
+                pen = pg.mkPen(color=QColor(r, g, b), width=1.5)
+                curve = self._plot_widget.plot(name=adef.name, pen=pen)
+                curve.setVisible(adef.name not in hidden)
+                curve.visibleChanged.connect(self._save_legend_state)
+                self._curves.append(curve)
+        finally:
+            self._rebuilding = False
+        lo, hi = angle_set(conv).y_range
         self._plot_widget.setYRange(lo, hi)
 
         names = [a.name for a in defs]
@@ -825,6 +906,7 @@ class AnalysisTab(QWidget):
         # Give the 3D viewer equal share with the 2 camera panels (640+640 vs viewer)
         top_splitter.setStretchFactor(0, 2)
         top_splitter.setStretchFactor(1, 1)
+        remember_splitter(top_splitter, "analysis/top")
 
         layout.addWidget(top_splitter)
 
@@ -835,7 +917,7 @@ class AnalysisTab(QWidget):
         self._sensor_plots.link_x(self._plot_widget.getPlotItem())
         self._sensor_plots.seek_frame.connect(self._on_sensor_seek)
         self._sensor_plots.region_changed.connect(self._on_sensor_region)
-        self._sensor_plots.offset_changed.connect(lambda _ms: self._refresh_sensor_stats())
+        self._sensor_plots.offset_changed.connect(self._on_sensor_offset)
         split.addWidget(self._sensor_plots)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
@@ -859,7 +941,18 @@ class AnalysisTab(QWidget):
         pw.showGrid(x=True, y=True, alpha=0.3)
         legend = pw.addLegend(offset=(-10, 10))
         legend.setBrush((30, 30, 30, 200))
+        self._legend = legend
         # Curves (one per angle) are created by _rebuild_angle_widgets().
+
+        # Second view box (right axis) for Movesense channels, X-linked.
+        pi = pw.getPlotItem()
+        self._overlay_vb = pg.ViewBox()
+        self._overlay_vb.setMouseEnabled(x=False, y=False)
+        pi.scene().addItem(self._overlay_vb)
+        pi.getAxis("right").linkToView(self._overlay_vb)
+        self._overlay_vb.setXLink(pi)
+        pi.vb.sigResized.connect(self._sync_overlay_geometry)
+        self._overlay_curves: dict[str, pg.PlotDataItem] = {}
 
         # Frame cursor
         self._cursor = pg.InfiniteLine(
@@ -1079,9 +1172,96 @@ class AnalysisTab(QWidget):
     # Angle display slots
     # =========================================================================
 
-    def _on_angle_toggled(self, _checked: bool) -> None:
+    def _on_angle_toggled(self, _checked: bool = False) -> None:
+        if self._rebuilding:
+            return
+        off = [cb.text() for cb in self._angle_checks if not cb.isChecked()]
+        app_settings().setValue(f"analysis/angles_off/{self._convention}", off)
         self._redraw_curves()
         self._refresh_full_stats()
+
+    # ------------------------------------------------------------------
+    # Sensor overlay on the angle chart
+    # ------------------------------------------------------------------
+
+    def _sync_overlay_geometry(self) -> None:
+        vb = self._plot_widget.getPlotItem().vb
+        self._overlay_vb.setGeometry(vb.sceneBoundingRect())
+        self._overlay_vb.linkedViewChanged(vb, self._overlay_vb.XAxis)
+
+    def _on_overlay_toggled(self, _checked: bool = False) -> None:
+        on = [k for k, cb in self._overlay_checks.items() if cb.isChecked()]
+        app_settings().setValue("analysis/sensor_overlay", on)
+        self._redraw_overlay()
+
+    @property
+    def overlay_curves(self) -> dict[str, pg.PlotDataItem]:
+        return dict(self._overlay_curves)
+
+    def _redraw_overlay(self) -> None:
+        """(Re)draw the checked Movesense channels on the right axis."""
+        pi = self._plot_widget.getPlotItem()
+        for curve in self._overlay_curves.values():
+            self._legend.removeItem(curve)
+            self._overlay_vb.removeItem(curve)
+        self._overlay_curves = {}
+        sp = self._sensor_plots
+        data = sp.data
+        present = set(data.streams) if data is not None else set()
+        for kind, cb in self._overlay_checks.items():
+            cb.setEnabled(kind in present)
+        self._overlay_group.setVisible(bool(present))
+        hidden = set(_setting_list("analysis/legend_hidden/sensor", []))
+        units = []
+        self._rebuilding = True
+        try:
+            for kind, label, unit in OVERLAY_CHANNELS:
+                if kind not in present or not self._overlay_checks[kind].isChecked():
+                    continue
+                x = sp.stream_x(kind)
+                y = channel_series(data.streams[kind])
+                n = min(len(x), len(y))
+                hr = kind == "hr"
+                curve = pg.PlotDataItem(
+                    x[:n],
+                    y[:n],
+                    pen=pg.mkPen(_OVERLAY_COLORS[kind], width=1.5 if hr else 1),
+                    symbol="o" if hr else None,
+                    symbolSize=3,
+                    symbolBrush=_OVERLAY_COLORS[kind],
+                    connect="finite",
+                )
+                self._overlay_vb.addItem(curve)
+                self._legend.addItem(curve, f"{label} ({unit})")
+                curve.setVisible(kind not in hidden)
+                curve.visibleChanged.connect(self._save_legend_state)
+                self._overlay_curves[kind] = curve
+                units.append(f"{label} ({unit})")
+        finally:
+            self._rebuilding = False
+        if units:
+            pi.showAxis("right")
+            pi.setLabel("right", " / ".join(units))
+            self._overlay_vb.enableAutoRange(axis=pg.ViewBox.YAxis)
+            self._sync_overlay_geometry()
+        else:
+            pi.hideAxis("right")
+
+    def _set_all_angles(self, on: bool) -> None:
+        for cb in self._angle_checks:
+            cb.blockSignals(True)
+            cb.setChecked(on)
+            cb.blockSignals(False)
+        self._on_angle_toggled()
+
+    def _save_legend_state(self) -> None:
+        """A legend click hid / showed a curve: remember it per convention."""
+        if self._rebuilding:
+            return
+        hidden = [a.name for a, c in zip(self._defs(), self._curves) if not c.isVisible()]
+        app_settings().setValue(f"analysis/legend_hidden/{self._convention}", hidden)
+        hidden_ov = [k for k, c in self._overlay_curves.items() if not c.isVisible()]
+        app_settings().setValue("analysis/legend_hidden/sensor", hidden_ov)
 
     def _on_person_changed(self, _idx: int) -> None:
         self._redraw_curves()

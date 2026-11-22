@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -34,6 +35,7 @@ from app.capture.preprocess import PreprocessSettings
 from .board_widget import BoardConfigWidget
 from .error_dialog import show_worker_error
 from .intrinsics_widget import IntrinsicsSourceWidget
+from .layout_state import remember_splitter
 from .workers import CalibWorker, OriginWorker
 
 
@@ -110,7 +112,7 @@ class CalibTab(QWidget):
         ctrl_scroll = QScrollArea()
         ctrl_scroll.setWidgetResizable(True)
         ctrl_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        ctrl_scroll.setFixedWidth(360)
+        ctrl_scroll.setMinimumWidth(300)
         ctrl_scroll.setWidget(ctrl_panel)
 
         # Video inputs
@@ -298,7 +300,9 @@ class CalibTab(QWidget):
         self._progress_bar.setValue(0)
         ctrl_layout.addWidget(self._progress_bar)
 
-        root.addWidget(ctrl_scroll)
+        main_split = QSplitter(Qt.Orientation.Horizontal)
+        main_split.addWidget(ctrl_scroll)
+        root.addWidget(main_split)
 
         # ── Right: results log + frame preview ───────────────────────
         right_panel = QWidget()
@@ -318,7 +322,8 @@ class CalibTab(QWidget):
         self._preview_right.setStyleSheet("background:#1a1a1a; color:#888;")
         preview_layout.addWidget(self._preview_left)
         preview_layout.addWidget(self._preview_right)
-        right_layout.addWidget(preview_group)
+        right_split = QSplitter(Qt.Orientation.Vertical)
+        right_split.addWidget(preview_group)
 
         log_group = QGroupBox("Results")
         log_layout = QVBoxLayout(log_group)
@@ -326,9 +331,16 @@ class CalibTab(QWidget):
         self._log.setReadOnly(True)
         self._log.setFontFamily("monospace")
         log_layout.addWidget(self._log)
-        right_layout.addWidget(log_group, 1)
+        right_split.addWidget(log_group)
+        right_split.setStretchFactor(1, 1)
+        right_layout.addWidget(right_split, 1)
+        remember_splitter(right_split, "calib/right")
 
-        root.addWidget(right_panel, 1)
+        main_split.addWidget(right_panel)
+        main_split.setStretchFactor(0, 0)
+        main_split.setStretchFactor(1, 1)
+        main_split.setSizes([360, 1000])
+        remember_splitter(main_split, "calib/main")
 
     def _validate_inputs(self) -> None:
         """Enable Run button only when all required paths are non-empty and exist."""

@@ -88,3 +88,38 @@ def test_main_window_opens_sensor_recording(qtbot, tmp_path, monkeypatch):
     # offset changed in one tab is mirrored in the other
     win._recon_tab._sensor_plots.nudge_offset(50)
     assert win._analysis_tab.sensor_plots.offset_ms == 50
+
+
+def test_sensor_overlay_on_angle_chart(qtbot, tmp_path):
+    prefix = str(tmp_path / "rec")
+    write_recording_sidecars(prefix, n=30, fps=50.0)
+    recorded_session(prefix, 0.5)
+    tab = AnalysisTab()
+    qtbot.addWidget(tab)
+    tab.show()
+    tab.load_pose3d(_make_standing_pose3d(tmp_path, T=30, fps=50.0))
+    assert not tab._overlay_group.isVisibleTo(tab)  # no sensor data yet
+    tab.set_sensor_recording(f"{prefix}_left.avi", f"{prefix}_right.avi")
+    assert tab._overlay_group.isVisibleTo(tab)
+    curves = tab.overlay_curves
+    present = set(tab.sensor_plots.data.streams)
+    assert set(curves) == {"hr", "acc"} & present  # default overlay channels
+    x, y = curves["acc"].getData()
+    assert len(x) > 5 and abs(float(y.mean()) - 9.8) < 2.0  # |acc| at rest ≈ g
+    legend_names = [label.text for _s, label in tab._legend.items]
+    assert any(n.startswith("|Acc|") for n in legend_names)
+    assert "|Acc|" in tab._plot_widget.getPlotItem().getAxis("right").labelText
+
+    tab._overlay_checks["gyro"].setChecked(True)
+    tab._overlay_checks["hr"].setChecked(False)
+    assert set(tab.overlay_curves) == {"acc", "gyro"} & present
+
+    # the sync offset moves the overlay too
+    x0 = tab.overlay_curves["acc"].getData()[0][0]
+    tab.sensor_plots.nudge_offset(100)
+    assert tab.overlay_curves["acc"].getData()[0][0] == pytest.approx(x0 + 0.1, abs=1e-3)
+
+    # legend-hidden overlay stays hidden after a redraw
+    tab.overlay_curves["acc"].setVisible(False)
+    tab.refresh_sensor_views()
+    assert not tab.overlay_curves["acc"].isVisible()

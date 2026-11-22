@@ -23,6 +23,15 @@ wheels = [
 ]
 
 [[package]]
+name = "aiofiles"
+version = "25.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/41/c3/534eac40372d8ee36ef40df62ec129bee4fdb5ad9706e58a29be53b2c970/aiofiles-25.1.0.tar.gz", hash = "sha256:a8d728f0a29de45dc521f18f07297428d56992a742f0cd2701ba86e44d23d5b2", size = 46354, upload-time = "2025-10-09T20:51:04.358Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bc/8a/340a1555ae33d7354dbca4faa54948d76d89a27ceef032c8c3bc661d003e/aiofiles-25.1.0-py3-none-any.whl", hash = "sha256:abe311e527c862958650f9438e859c1fa7568a141b22abcd015e120e86a85695", size = 14668, upload-time = "2025-10-09T20:51:03.174Z" },
+]
+
+[[package]]
 name = "async-timeout"
 version = "5.0.1"
 source = { registry = "https://pypi.org/simple" }
@@ -58,6 +67,7 @@ dev = [
 ]
 movesense = [
     { name = "bleak" },
+    { name = "sbem-tools" },
 ]
 rtmpose = [
     { name = "onnxruntime" },
@@ -82,6 +92,7 @@ requires-dist = [
     { name = "requests", specifier = ">=2.31" },
     { name = "rtmlib", marker = "extra == 'rtmpose'", specifier = ">=0.0.5" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.3" },
+    { name = "sbem-tools", marker = "extra == 'movesense'", git = "https://bitbucket.org/movesense/sbem-tools.git?rev=0dad8d899debeabff7ebeac88ee47ebefacda6a9" },
     { name = "scipy", specifier = ">=1.11" },
 ]
 provides-extras = ["rtmpose", "movesense", "dev"]
@@ -1255,6 +1266,14 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/f6/58/ac864a75067dcbd3b95be5ab4eb2b601d7fbc3d3d736a27e391a4f92a5c1/ruff-0.15.1-py3-none-win32.whl", hash = "sha256:660975d9cb49b5d5278b12b03bb9951d554543a90b74ed5d366b20e2c57c2098", size = 10462555, upload-time = "2026-02-12T23:09:29.899Z" },
     { url = "https://files.pythonhosted.org/packages/e0/5e/d4ccc8a27ecdb78116feac4935dfc39d1304536f4296168f91ed3ec00cd2/ruff-0.15.1-py3-none-win_amd64.whl", hash = "sha256:c820fef9dd5d4172a6570e5721704a96c6679b80cf7be41659ed439653f62336", size = 11599956, upload-time = "2026-02-12T23:09:01.157Z" },
     { url = "https://files.pythonhosted.org/packages/2a/07/5bda6a85b220c64c65686bc85bd0bbb23b29c62b3a9f9433fa55f17cda93/ruff-0.15.1-py3-none-win_arm64.whl", hash = "sha256:5ff7d5f0f88567850f45081fac8f4ec212be8d0b963e385c3f7d0d2eb4899416", size = 10874604, upload-time = "2026-02-12T23:09:05.515Z" },
+]
+
+[[package]]
+name = "sbem-tools"
+version = "0.1.2"
+source = { git = "https://bitbucket.org/movesense/sbem-tools.git?rev=0dad8d899debeabff7ebeac88ee47ebefacda6a9#0dad8d899debeabff7ebeac88ee47ebefacda6a9" }
+dependencies = [
+    { name = "aiofiles" },
 ]
 
 [[package]]

@@ -31,6 +31,9 @@ pip install -e ".[rtmpose]"
 # external/) matching your Python version. NOT `pip install PySpin` (unrelated package).
 uv pip install external/spinnaker_python-*-cp312-*.whl
 # Later: `uv sync --inexact` keeps it (plain `uv sync` removes it).
+
+# Movesense sensor: Bluetooth (bleak) + .sbem log decoding (sbem-tools, from git):
+uv sync --inexact --extra movesense
 ```
 
 ---

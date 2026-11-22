@@ -44,6 +44,11 @@ class SimulatedSensor:
         self._current: dict | None = None
         #: fraction of streamed packets dropped (BLE loss), 0..1
         self.stream_drop = 0.0
+        # Quirks seen on Default Firmware 1.0.1 (hardware test 2026-11-22):
+        #: replies to PUT /Time, DataLogger state and system mode carry ref 0
+        self.ref0_replies = True
+        #: False: UNSUBSCRIBE gets no reply at all
+        self.answer_unsubscribe = True
         self._rng = random.Random(serial)
 
     # clocks
@@ -171,6 +176,14 @@ def get_sensor(serial: str, **kwargs) -> SimulatedSensor:
     return SENSORS[serial]
 
 
+def fake_scan() -> list[tuple[str, str, int | None]]:
+    """Scan result of the simulator: ``[(name, address, rssi)]`` like ``scan_sensors``."""
+    return [
+        (f"{gsp.NAME_PREFIX} SIM000001", "SIM:00:00:00:00:01", -55),
+        (f"{gsp.NAME_PREFIX} SIM000002", "SIM:00:00:00:00:02", -71),
+    ]
+
+
 def stream_payload(path: str, t0_ms: float, n: int, hr_bpm: float) -> bytes:
     """One subscription notification payload in the layouts of app.movesense.stream."""
     from app.movesense.stream import ECG_LSB_MV, path_kinds
@@ -296,7 +309,7 @@ class SimulatedTransport:
                 self._reply(ref, 404)
         elif cmd == gsp.Cmd.PUT_UTCTIME:
             s.set_utc(struct.unpack("<Q", body[:8])[0])
-            self._reply(ref, 200)
+            self._reply(0 if s.ref0_replies else ref, 200)
         elif cmd == gsp.Cmd.PUT_DATALOGGER_CONFIG:
             if s.dl_state == gsp.DLState.LOGGING:
                 self._reply(ref, 409)
@@ -305,9 +318,9 @@ class SimulatedTransport:
             self._reply(ref, 200)
         elif cmd == gsp.Cmd.PUT_DATALOGGER_STATE:
             (s.start if body[0] == gsp.DLState.LOGGING else s.stop)()
-            self._reply(ref, 200)
+            self._reply(0 if s.ref0_replies else ref, 200)
         elif cmd == gsp.Cmd.PUT_SYSTEMMODE:
-            self._reply(ref, 202)
+            self._reply(0 if s.ref0_replies else ref, 202)
             s.stop()
             asyncio.get_running_loop().call_later(0.01, self.drop_link)
         elif cmd == gsp.Cmd.CLEAR_LOGBOOK:
@@ -346,6 +359,7 @@ class SimulatedTransport:
             task = self._streams.pop(ref, None)
             if task is not None:
                 task.cancel()
-            self._reply(ref, 200)
+            if s.answer_unsubscribe:
+                self._reply(ref, 200)
         else:
             self._reply(ref, 400)

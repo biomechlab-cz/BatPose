@@ -54,12 +54,56 @@ def test_convention_is_remembered(tab, qtbot):
     assert w2._full_table.rowCount() == len(ANATOMICAL_DEFINITIONS)
 
 
-def test_unchecked_angle_stays_unchecked_when_name_matches(tab):
-    tab._angle_checks[0].setChecked(False)
+def _checked(tab) -> dict[str, bool]:
+    return {cb.text(): cb.isChecked() for cb in tab._angle_checks}
+
+
+def test_selection_is_kept_per_convention(tab, qtbot):
+    tab._angle_checks[0].setChecked(False)  # L Knee (geometric)
     tab.set_convention("anatomical")
+    tab._angle_checks[1].setChecked(False)  # R Knee Flexion
     tab.set_convention("geometric")
-    # names differ between sets, so nothing carries over except identical names
+    assert not tab._angle_checks[0].isChecked()
     assert all(cb.isChecked() for cb in tab._angle_checks[1:])
+    tab.set_convention("anatomical")
+    assert not _checked(tab)["R Knee Flexion"]
+    # and across restarts
+    w2 = AnalysisTab()
+    qtbot.addWidget(w2)
+    assert not _checked(w2)["R Knee Flexion"]
+
+
+def test_abduction_unchecked_by_default(tab):
+    tab.set_convention("anatomical")
+    for name, on in _checked(tab).items():
+        assert on == ("Abduction" not in name), name
+    k = [d.name for d in ANATOMICAL_DEFINITIONS].index("L Hip Abduction")
+    x, _y = tab._curves[k].getData()
+    assert x is None or len(x) == 0  # unchecked → not drawn
+
+
+def test_all_and_none(tab):
+    tab.set_convention("anatomical")
+    tab._set_all_angles(True)
+    assert all(_checked(tab).values())
+    assert all(len(c.getData()[0]) for c in tab._curves)
+    tab._set_all_angles(False)
+    assert not any(_checked(tab).values())
+    tab.set_convention("geometric")
+    tab.set_convention("anatomical")
+    assert not any(_checked(tab).values())
+
+
+def test_legend_hidden_curve_sticks(tab, qtbot):
+    tab._curves[3].setVisible(False)  # what a legend click does
+    tab.set_convention("anatomical")
+    assert all(c.isVisible() for c in tab._curves)
+    tab.set_convention("geometric")
+    assert not tab._curves[3].isVisible()
+    assert all(c.isVisible() for k, c in enumerate(tab._curves) if k != 3)
+    w2 = AnalysisTab()
+    qtbot.addWidget(w2)
+    assert not w2._curves[3].isVisible()
 
 
 def test_csv_headers_follow_convention(tab, tmp_path):

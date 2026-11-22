@@ -24,20 +24,17 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
-from pathlib import Path
 
 import numpy as np
+
+from app.logfiles import file_logger
 
 from .base import BaseCapture, CaptureFrame
 
 # File-based logger so crashes leave a trace even when the process is killed.
-_log_path = Path.home() / ".config" / "BatPose" / "flir.log"
-_log_path.parent.mkdir(parents=True, exist_ok=True)
-logging.basicConfig(
-    filename=str(_log_path),
-    level=logging.DEBUG,
-    format="%(asctime)s %(levelname)s %(message)s",
-)
+# Only app.capture.* goes there (not the root logger: OpenGL / matplotlib DEBUG
+# output used to flood the file).
+_log_path = file_logger("app.capture", "flir.log")
 _log = logging.getLogger(__name__)
 
 
@@ -782,10 +779,24 @@ class FlirCapture(BaseCapture):
                     max_rates.append(max_rate)
                     cam.AcquisitionFrameRate.SetValue(min(float(self._fps_val), max_rate))
                     applied_rates.append(float(cam.AcquisitionFrameRate.GetValue()))
+                    _log.info(
+                        "roi[%s]: %s -> AcquisitionFrameRate max %.1f, set %.1f",
+                        side,
+                        applied,
+                        max_rate,
+                        applied_rates[-1],
+                    )
                 else:
                     # Hardware-triggered secondary: its achievable rate (exposure +
                     # readout at this crop) bounds the pair too.
-                    max_rates.append(float(cam.AcquisitionResultingFrameRate.GetValue()))
+                    resulting = float(cam.AcquisitionResultingFrameRate.GetValue())
+                    max_rates.append(resulting)
+                    _log.info(
+                        "roi[%s]: %s -> triggered, AcquisitionResultingFrameRate %.1f",
+                        side,
+                        applied,
+                        resulting,
+                    )
             except Exception as exc:
                 _log.debug("roi[%s]: frame rate limits unavailable (%s)", side, exc)
             try:
@@ -796,6 +807,13 @@ class FlirCapture(BaseCapture):
                 pass
         self.max_fps = min(max_rates) if max_rates else None
         self.link_max_fps = min(link_rates) if link_rates else None
+        _log.info(
+            "fps limits: camera %s, link %s (per side %s / %s)",
+            self.max_fps,
+            self.link_max_fps,
+            [round(r, 1) for r in max_rates],
+            [round(r, 1) for r in link_rates],
+        )
         if applied_rates and min(applied_rates) < self._fps_val - 0.01:
             # The camera clamped the rate: run (and record) at what it really does,
             # so frame pairing and the video's fps tag stay correct.

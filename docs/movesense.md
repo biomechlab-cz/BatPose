@@ -7,9 +7,12 @@ the log and show ECG / HR / IMU plots under the 3D view.
 ## Install
 
 ```bash
-uv pip install bleak                       # Bluetooth (or: the "movesense" extra)
-uv pip install "git+https://bitbucket.org/movesense/sbem-tools.git"   # decode .sbem logs
+uv sync --inexact --extra movesense        # bleak (Bluetooth) + sbem-tools (.sbem decoding)
 ```
+
+Both are in the lock file. sbem-tools (MIT) is not on PyPI; it comes from
+Movesense's git repository, pinned to a commit in `[tool.uv.sources]` in
+`pyproject.toml`. `--inexact` keeps the PySpin wheel installed.
 
 Without `bleak` only the simulator works (serial `SIM…`). Without `sbem-tools`
 logs still download (`.sbem` is kept) but cannot be plotted until it is installed.
@@ -18,7 +21,9 @@ DataLogger (as shipped for the Movesense Flash datalogger tools).
 
 ## Workflow (Live Capture tab → "Movesense sensor")
 
-1. Enter the sensor serial (or its last digits). Choose channels and rates —
+1. Enter the sensor serial (or its last digits), or press **Scan** to list the
+   advertising sensors (5 s; strongest first) and pick one. A sensor that is
+   asleep or connected to a phone app does not advertise. Choose channels and rates —
    defaults: ECG 250 Hz (mV), accelerometer + gyroscope 52 Hz, HR + RR. Rates come
    from a dropdown or can be typed; unsupported or risky rates show a warning
    (Movesense warns that ECG > 200 Hz / IMU > 104 Hz may drop samples).
@@ -26,21 +31,31 @@ DataLogger (as shipped for the Movesense Flash datalogger tools).
    (otherwise BatPose connects when recording starts, which takes a few seconds).
    Erase the sensor memory if it holds old logs.
 3. **Start Recording** starts the video and the sensor log together
-   ("Start sensor log with video recording").
+   ("Start sensor log with video recording"). With **Wait for the sensor before
+   starting the video**, the video starts only once the sensor confirms it is
+   logging; if the sensor fails, no video is recorded. Unticked, the video
+   starts immediately whatever the sensor does.
+   The sensor state (starting / ● logging / stopped / NOT recording) shows next
+   to the video's ● REC and in the Movesense section title.
 4. The subject may walk away; the sensor keeps logging. Stopping the video does
    not stop the sensor.
-5. When the subject is back, press **Stop & download**: BatPose reconnects,
-   reads the sensor clock (drift), stops the log, downloads it and decodes it.
-   If the link drops, press it again — it resumes.
+5. When the subject is back, press **Stop sensor log**: BatPose reconnects,
+   reads the sensor clock (drift) and stops the log. The log stays on the sensor.
+6. **Download…** asks where to save it. The default is the video's folder and
+   name (`<prefix>_movesense…`), so it is found with the video. The panel then
+   shows the folder with an **Open folder** link, and decodes the log. If the
+   link drops, press Download… again — it resumes. Erase the sensor memory
+   yourself (**Erase sensor memory…**) when you no longer need its logs.
 
 A started-but-not-downloaded log survives a BatPose restart: opening the project
 picks it up again (Capture tab shows "…was not downloaded yet").
 
 ### Sensor-only recordings
 
-**Start sensor-only log** records with the sensor alone, with no video (for
+**Start sensor log** records with the sensor alone, with no video (for
 example to check the sensor). The recording is saved in the capture folder as
-`ms_<date>_<time>` and stopped with **Stop & download** as usual.
+`ms_<date>_<time>`. The same button then reads **Stop sensor log** (onboard;
+then **Download…**) or **Stop stream** (stream mode, saved immediately).
 
 **Files on sensor…** lists the logs stored on the sensor (id, date, size). From
 there you can:
@@ -56,16 +71,17 @@ Open any recording with **File → Open sensor recording…** (`*_movesense.json
 It shows in both the Reconstruction and the Analysis tab. In the Analysis tab,
 drag on the plots to select a segment.
 
-### Stream mode (live check)
+### Stream mode (live)
 
-**Stream (check)** subscribes to the channels over Bluetooth, with a live view
-of the last 10 s and per-channel rate and packet loss. It needs **Connect** first
-and the sensor in range. At high rates, expect losses.
-
-| Action | Result |
-|---|---|
-| **Live view** | stream only, nothing is saved |
-| **Start sensor-only stream** / Start Recording (video) | streams and saves what arrives to `<prefix>_movesense.npz`. It also writes a raw dump of every notification, `<prefix>_movesense_stream_raw.bin`. A video stream stops with the video; a lost link stops it and keeps the data. |
+**Stream (live)** subscribes to the channels over Bluetooth (connecting first if
+needed). **Start sensor stream** (or Start Recording with video) opens a
+resizable **Movesense live** window charting the last 5 / 10 / 30 s (ECG, acc
+x/y/z + |acc|, |gyro|, HR) with per-channel rate and packet loss. The panel keeps
+a one-line status, an |acc| sparkline and **Chart…** to reopen a closed window.
+What arrives is saved to `<prefix>_movesense.npz`, plus a raw dump of every
+notification, `<prefix>_movesense_stream_raw.bin`. **Stop stream** ends it; a
+video stream stops with the video; a lost link stops it and keeps the data. The
+sensor must stay in range; at high rates, expect losses.
 
 Streamed samples are timed by the sensor timestamps, mapped to the host clock
 through the earliest packet arrivals. Payload layouts for raw ECG and IMU9
@@ -112,9 +128,28 @@ selected segment:
 Logs downloaded with another tool can be attached with **Import log…**; they are
 aligned through the sensor's UTC clock only (no BatPose anchors).
 
+## Troubleshooting: the trace log
+
+Every Bluetooth request and reply (command, ref, status, latency, hex bytes),
+connect / disconnect events and session steps go to
+`~/.config/BatPose/movesense.log`. A timeout names the command that got no
+answer (e.g. `sensor did not answer 'configure DataLogger' within 10 s`), and
+GUI error messages point to the log. The sensor firmware keeps no error log the
+host can read over this protocol, so this trace is the diagnostic.
+
+Firmware quirks found with Default Firmware 1.0.1 (handled; the simulator
+reproduces them):
+
+- Replies to set-time, DataLogger start/stop and reboot carry ref 0 instead of
+  the request's ref. BatPose gives such a reply to the oldest outstanding command.
+- UNSUBSCRIBE is never answered. BatPose waits 0.5 s per channel, then moves on.
+
 ## Hardware check without the GUI
 
+Add `-v` to print the trace on the console.
+
 ```bash
+uv run python scripts/movesense_check.py scan
 uv run python scripts/movesense_check.py status   -s 123456
 uv run python scripts/movesense_check.py start    -s 123456 --out data/ms_test/rec1
 uv run python scripts/movesense_check.py download --out data/ms_test/rec1 --erase

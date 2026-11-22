@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -26,6 +27,20 @@ class SimulatorConfig:
     height: int = 720
     fps: float = 30.0
     max_frames: int | None = None
+
+
+#: Simulated readout model, roughly a Blackfly S: full rate at 1200 rows, the
+#: maximum rate scales with 1 / rows; the USB link carries ~380 MB/s (1 B/px).
+SIM_BASE_FPS = 163.0
+SIM_BASE_ROWS = 1200
+SIM_LINK_BYTES_S = 380e6
+
+
+def simulated_limits(sizes: list[tuple[int, int]]) -> tuple[float, float]:
+    """``(camera max fps, link max fps)`` for the frame sizes ``[(w, h), ...]``."""
+    cam = min(SIM_BASE_FPS * SIM_BASE_ROWS / max(1, h) for _w, h in sizes)
+    link = min(SIM_LINK_BYTES_S / max(1, w * h) for w, h in sizes)
+    return float(cam), float(link)
 
 
 class SimulatorCapture(BaseCapture):
@@ -69,8 +84,14 @@ class SimulatorCapture(BaseCapture):
             side: self._clamp_roi(r)
             for side, r in (("left", sensor_roi_left), ("right", sensor_roi_right))
         }
-        self.max_fps = None
-        self.link_max_fps = None
+        # Like a camera: the maximum rate grows as the crop gets shorter, and the
+        # requested rate is clamped to what the "camera" can do at this crop.
+        self.max_fps, self.link_max_fps = simulated_limits(
+            [self._frame_wh(side) for side in ("left", "right")]
+        )
+        limit = min(self.max_fps, self.link_max_fps)
+        if self._cfg.fps > limit:
+            self._cfg = dataclasses.replace(self._cfg, fps=limit)
         self.serials = {"left": "SIM-LEFT", "right": "SIM-RIGHT"}
         self._realtime = realtime
         self._started = False
@@ -113,6 +134,10 @@ class SimulatorCapture(BaseCapture):
         x, y, w, h = (int(v) for v in roi)
         w, h = max(1, min(w, sw)), max(1, min(h, sh))
         return (max(0, min(x, sw - w)), max(0, min(y, sh - h)), w, h)
+
+    def _frame_wh(self, side: str) -> tuple[int, int]:
+        roi = self.sensor_roi[side]
+        return (roi[2], roi[3]) if roi else self.sensor_size
 
     def _crop(self, img: np.ndarray, side: str) -> np.ndarray:
         roi = self.sensor_roi[side]

@@ -95,3 +95,22 @@ def sensor_stats(
             if kind == "acc":
                 out["Acc rate"], _g = _rate_and_gaps(x_of[kind][m])
     return out
+
+
+#: Channels that can be overlaid on the Analysis angle chart: (kind, label, unit).
+OVERLAY_CHANNELS: list[tuple[str, str, str]] = [
+    ("hr", "HR", "bpm"),
+    ("acc", "|Acc|", "m/s²"),
+    ("gyro", "|Gyro|", "°/s"),
+    ("ecg", "ECG", "mV"),
+]
+
+
+def channel_series(stream: Stream) -> np.ndarray:
+    """One value per sample for plotting: HR bpm, |xyz| for 3-axis, else the samples."""
+    v = np.asarray(stream.values, np.float64)
+    if stream.kind == "hr":
+        return v[:, 0] if v.ndim == 2 else v
+    if v.ndim == 2 and v.shape[1] == 3:
+        return np.linalg.norm(v, axis=1)
+    return v.reshape(len(v), -1)[:, 0] if v.ndim == 2 else v

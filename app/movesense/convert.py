@@ -51,7 +51,7 @@ def load_log_content(path: str) -> dict:
             if not sbem_tools_available():
                 raise RuntimeError(
                     "decoding .sbem logs needs Movesense sbem-tools: "
-                    'uv pip install "git+https://bitbucket.org/movesense/sbem-tools.git"'
+                    "uv sync --inexact --extra movesense"
                 )
             asyncio.run(sbem_to_json(path, json_path))
         path = json_path

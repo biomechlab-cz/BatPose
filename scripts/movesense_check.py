@@ -8,6 +8,10 @@ Validates the onboard-logging cycle BatPose uses, on a real sensor:
     uv run python scripts/movesense_check.py download --out data/ms_test [--erase]
     uv run python scripts/movesense_check.py erase    -s 123456
     uv run python scripts/movesense_check.py stream   -s 123456 --seconds 10 [--out data/ms_s]
+    uv run python scripts/movesense_check.py scan
+
+Add ``-v`` to print the GSP trace (every request / reply) on the console; it is
+always written to ``~/.config/BatPose/movesense.log``.
 
 ``stream`` subscribes live and prints rates / packet loss / decode errors and
 the first decoded values (checks the payload layouts; ``--out`` also saves the
@@ -21,10 +25,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import sys
 
 from app.console import console_safe
-from app.movesense.session import LogConfig, MovesenseSession, default_device, sidecar_path
+from app.movesense.device import setup_log
+from app.movesense.session import (
+    LogConfig,
+    MovesenseSession,
+    default_device,
+    scan,
+    sidecar_path,
+)
 
 
 def say(msg: object) -> None:
@@ -90,7 +102,10 @@ async def stream(serial: str, cfg: LogConfig, seconds: float, out: str | None) -
 
 async def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("command", choices=["status", "start", "check", "download", "erase", "stream"])
+    p.add_argument(
+        "command", choices=["status", "start", "check", "download", "erase", "stream", "scan"]
+    )
+    p.add_argument("-v", "--verbose", action="store_true", help="print the GSP trace")
     p.add_argument("--seconds", type=float, default=10.0, help="stream duration")
     p.add_argument("-s", "--serial", help="sensor serial (or its last digits)")
     p.add_argument("--out", help="output prefix, e.g. data/ms_test/rec1")
@@ -100,8 +115,18 @@ async def main() -> None:
     p.add_argument("--no-hr", action="store_true")
     p.add_argument("--erase", action="store_true", help="erase sensor memory after download")
     a = p.parse_args()
+    say(f"trace: {setup_log()}")
+    if a.verbose:
+        h = logging.StreamHandler(sys.stdout)
+        h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logging.getLogger("app.movesense").addHandler(h)
 
-    if a.command == "status":
+    if a.command == "scan":
+        found = await scan(simulated=bool(a.serial and a.serial.upper().startswith("SIM")))
+        for name, address, rssi in found:
+            say(f"{name:28s} {address}  {rssi} dBm")
+        say(f"{len(found)} sensor(s)")
+    elif a.command == "status":
         await status(a.serial)
     elif a.command == "stream":
         await stream(a.serial, parse_config(a), a.seconds, a.out)

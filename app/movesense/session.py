@@ -10,7 +10,8 @@ Typical use (from a worker thread's event loop)::
     await s.start()               # video recording starts at the same time
     ...                           # subject may leave BLE range
     await s.check()               # optional: is it still logging?
-    await s.stop_and_download()   # reconnect, stop, fetch, (erase)
+    await s.stop()                # reconnect, stop logging (log stays on the sensor)
+    await s.download()            # reconnect, fetch next to the sidecar
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import asyncio
 import contextlib
 import glob
 import json
+import logging
 import os
 import time
 from collections.abc import Callable
@@ -28,6 +30,8 @@ from enum import Enum
 from app.movesense import gsp
 from app.movesense.device import MovesenseDevice
 from app.movesense.timesync import Anchor, SensorClock
+
+_trace = logging.getLogger("app.movesense.session")
 
 SIDECAR_SUFFIX = "_movesense.json"
 
@@ -54,6 +58,27 @@ def default_device(serial: str) -> MovesenseDevice:
     from app.movesense.device import BleakTransport
 
     return MovesenseDevice(BleakTransport(serial))
+
+
+async def scan(timeout: float = 5.0, simulated: bool = False) -> list[tuple[str, str, int | None]]:
+    """Advertising Movesense sensors ``[(name, address, rssi)]``, strongest first.
+
+    *simulated* returns the simulator's fake sensors (serials ``SIM…``).
+    """
+    if simulated:
+        from app.movesense.simulator import fake_scan
+
+        found = fake_scan()
+    else:
+        from app.movesense.device import scan_sensors
+
+        found = await scan_sensors(timeout)
+    return sorted(found, key=lambda f: -(f[2] if f[2] is not None else -999))
+
+
+def serial_from_name(name: str) -> str:
+    """``"Movesense 233830000123"`` → ``"233830000123"``."""
+    return name.strip().split()[-1] if name.strip() else ""
 
 
 @dataclass
@@ -205,6 +230,7 @@ class MovesenseSession:
 
     def _event(self, msg: str) -> None:
         self.record.events.append({"unix_ns": time.time_ns(), "msg": msg})
+        _trace.info("%s: %s", self.record.prefix, msg)
         self._log(msg)
 
     def _anchor(self, a: Anchor) -> None:
@@ -283,27 +309,64 @@ class MovesenseSession:
         reboot_wait_s: float | None = None,
         dev: MovesenseDevice | None = None,
     ) -> list[str]:
-        """Stop logging (if still running), then download every new log.
-
-        *progress(bytes_so_far, log_id)*.  Returns the downloaded file paths.
-        Safe to call again after a failure (e.g. the link dropped mid-download).
-        """
+        """:meth:`stop` (if still logging), then :meth:`download`."""
         if self.state == State.LOGGING:
-            async with self._open(dev) as dev:
-                # Read the clock BEFORE stopping/rebooting: this anchor measures
-                # drift over the whole session.
-                self._anchor(await dev.read_utc("stop"))
-                raw = await dev.time_detailed_raw()
-                self.record.time_detailed_stop_hex = raw.hex() if raw else None
-                if await dev.dl_state() == gsp.DLState.LOGGING:
-                    self._anchor(await dev.stop_logging())
-                    self._event("logging stopped")
-                else:
-                    self._event("sensor was no longer logging")
-                self._set_state(State.STOPPED)
-                await dev.reboot()
-            await asyncio.sleep(REBOOT_WAIT_S if reboot_wait_s is None else reboot_wait_s)
+            await self.stop(reboot_wait_s=reboot_wait_s, dev=dev)
+            dev = None  # the sensor rebooted: the old link is gone
+        return await self.download(erase=erase, progress=progress, dev=dev)
 
+    async def stop(
+        self, reboot_wait_s: float | None = None, dev: MovesenseDevice | None = None
+    ) -> None:
+        """Stop logging (the log stays on the sensor until :meth:`download`).
+
+        The sensor is rebooted afterwards (its logbook needs it before a
+        download); returns once it should be back.
+        """
+        if self.state != State.LOGGING:
+            raise RuntimeError(f"cannot stop in state {self.state.value}")
+        async with self._open(dev) as dev:
+            # Read the clock BEFORE stopping/rebooting: this anchor measures
+            # drift over the whole session.
+            self._anchor(await dev.read_utc("stop"))
+            raw = await dev.time_detailed_raw()
+            self.record.time_detailed_stop_hex = raw.hex() if raw else None
+            if await dev.dl_state() == gsp.DLState.LOGGING:
+                self._anchor(await dev.stop_logging())
+                self._event("logging stopped")
+            else:
+                self._event("sensor was no longer logging")
+            self._set_state(State.STOPPED)
+            await dev.reboot()
+        await asyncio.sleep(REBOOT_WAIT_S if reboot_wait_s is None else reboot_wait_s)
+
+    def relocate(self, prefix: str) -> None:
+        """Save the session as *prefix* (folder + name) instead; before download only."""
+        if self.state == State.DOWNLOADED:
+            raise RuntimeError("already downloaded")
+        new = os.path.abspath(sidecar_path(prefix))
+        if new == self.sidecar:
+            return
+        old = self.sidecar
+        os.makedirs(os.path.dirname(new), exist_ok=True)
+        self.sidecar = new
+        self.record.prefix = os.path.basename(prefix)
+        self._event(f"saved as {prefix}")
+        self.save()
+        if os.path.exists(old):
+            os.remove(old)
+
+    async def download(
+        self,
+        erase: bool = False,
+        progress: Callable[[int, int], None] | None = None,
+        dev: MovesenseDevice | None = None,
+    ) -> list[str]:
+        """Download every new log next to the sidecar; returns the file paths.
+
+        *progress(bytes_so_far, log_id)*.  Safe to call again after a failure
+        (e.g. the link dropped mid-download).
+        """
         if self.state not in (State.STOPPED, State.DOWNLOADED):
             raise RuntimeError(f"cannot download in state {self.state.value}")
 

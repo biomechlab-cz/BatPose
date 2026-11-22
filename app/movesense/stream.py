@@ -40,7 +40,10 @@ PART1_MAX = 150
 #: raw ECG LSB in mV (0.38 µV per sample unit)
 ECG_LSB_MV = 0.000381469726563
 #: plausibility limits for inferred layouts
-_MAX_ABS = {"acc": 2000.0, "gyro": 10000.0, "magn": 10000.0, "ecg": 50.0}
+#: Sanity limits that catch a wrong payload layout.  ECG is loose: its raw layout
+#: is confirmed on hardware, and floating electrodes (sensor off the strap) give
+#: spikes of tens of mV that are real data.
+_MAX_ABS = {"acc": 2000.0, "gyro": 10000.0, "magn": 10000.0, "ecg": 1000.0}
 
 
 class DecodeError(ValueError):

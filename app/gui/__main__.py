@@ -61,6 +61,12 @@ def _install_crash_logging() -> None:
         previous(exc_type, exc, tb)
 
     sys.excepthook = _hook
+    try:  # Movesense GSP trace → ~/.config/BatPose/movesense.log
+        from app.logfiles import file_logger
+
+        file_logger("app.movesense", "movesense.log")
+    except Exception:
+        pass
 
 
 def _load_app_icon(icon_path: Path):

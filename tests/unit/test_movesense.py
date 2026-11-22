@@ -272,7 +272,9 @@ class TestSession:
         s = _session(tmp_path)
         run(s.start())
         run(s.stop_and_download(reboot_wait_s=0))
-        assert abs(s.sensor_clock().drift_ppm) < 1e5  # finite, fitted from 2+ anchors
+        # finite, fitted from 2+ anchors (they are only ms apart here, so host
+        # scheduling jitter alone can read as >1e5 ppm: no magnitude check)
+        assert np.isfinite(s.sensor_clock().drift_ppm)
 
     def test_refuses_when_sensor_already_logging(self, tmp_path):
         sim.get_sensor("SIM001").start()
@@ -307,3 +309,90 @@ def test_simulated_log_content_shape():
     assert n == pytest.approx(500, abs=sim.ECG_CHUNK)
     ts = np.array([c["Timestamp"] for c in ecg])
     assert np.all(np.diff(ts) > 0)
+
+
+# ── trace / diagnostics ─────────────────────────────────────────────────────
+
+
+class _SilentTransport:
+    """Accepts writes, never answers (a firmware that ignores a command)."""
+
+    name = "Movesense SILENT"
+
+    async def connect(self, on_notify, on_disconnect):
+        pass
+
+    async def write(self, data):
+        pass
+
+    async def disconnect(self):
+        pass
+
+
+def test_timeout_names_the_operation(caplog):
+    import asyncio
+    import logging
+
+    import pytest
+
+    from app.movesense.device import MovesenseDevice
+
+    async def go():
+        async with MovesenseDevice(_SilentTransport(), timeout=0.05) as dev:
+            await dev.configure(["/Meas/HR"])
+
+    with caplog.at_level(logging.DEBUG, logger="app.movesense"):
+        with pytest.raises(TimeoutError, match="configure DataLogger"):
+            asyncio.run(go())
+    assert any("TX ref=" in r.getMessage() for r in caplog.records)
+    assert any("TIMEOUT" in r.getMessage() for r in caplog.records)
+
+
+def test_trace_logs_replies(caplog):
+    import asyncio
+    import logging
+
+    from app.movesense import simulator as sim
+    from app.movesense.session import default_device
+
+    sim.SENSORS.clear()
+
+    async def go():
+        async with default_device("SIM77") as dev:
+            await dev.hello()
+            await dev.dl_state()
+
+    with caplog.at_level(logging.DEBUG, logger="app.movesense"):
+        asyncio.run(go())
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any(m.startswith("RX ref=") and "status=200" in m for m in msgs)
+    sim.SENSORS.clear()
+
+
+def test_scan_helpers():
+    import asyncio
+
+    from app.movesense.session import scan, serial_from_name
+
+    found = asyncio.run(scan(simulated=True))
+    assert [serial_from_name(n) for n, _a, _r in found] == ["SIM000001", "SIM000002"]
+    assert serial_from_name("Movesense 233830000123") == "233830000123"
+
+
+def test_file_logger_is_idempotent(tmp_path, monkeypatch):
+    import logging
+
+    from app import logfiles
+
+    monkeypatch.setattr(logfiles, "LOG_DIR", tmp_path)
+    name = "app.test_logfiles"
+    p1 = logfiles.file_logger(name, "x.log")
+    p2 = logfiles.file_logger(name, "x.log")
+    logger = logging.getLogger(name)
+    assert p1 == p2 and len(logger.handlers) == 1
+    logger.info("hello")
+    logger.handlers[0].flush()
+    assert "hello" in (tmp_path / "x.log").read_text(encoding="utf-8")
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        h.close()
