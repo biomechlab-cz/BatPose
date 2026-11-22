@@ -88,6 +88,41 @@ def test_pose_overlay_trace(qtbot, recording):
     assert np.nanmax(np.abs(w._pose_trace)) > 0.5
 
 
+def test_sensor_only_recording(qtbot, tmp_path):
+    prefix = str(tmp_path / "ms_1")
+    recorded_session(prefix, 0.4)
+    w = SensorPlotsWidget()
+    qtbot.addWidget(w)
+    msg = w.set_sensor_only(prefix)
+    assert msg and "sensor only" in msg
+    assert w.sensor_only and w.data is not None
+    assert w._x_of("ecg")[0] == pytest.approx(0.0, abs=0.05)
+    assert not w._pose_check.isVisibleTo(w)
+    got = []
+    w.seek_frame.connect(got.append)
+    w.region_select = True
+    regions = []
+    w.region_changed.connect(lambda lo, hi: regions.append((lo, hi)))
+    w.set_region(0.1, 0.3, emit=True)
+    assert regions == [(0.1, 0.3)] and w.region == (0.1, 0.3)
+    w.clear_region()
+    assert w.region is None
+
+
+def test_reload_offset_mirrors_without_saving(qtbot, recording, tmp_path):
+    left, right, _ = recording
+    a, b = SensorPlotsWidget(), SensorPlotsWidget()
+    qtbot.addWidget(a)
+    qtbot.addWidget(b)
+    a.set_recording(left, right, 40, 50.0)
+    b.set_recording(left, right, 40, 50.0)
+    a.offset_changed.connect(lambda ms: b.reload_offset(ms, a.prefix))
+    a.nudge_offset(100, save=False)
+    assert b.offset_ms == 100
+    b.reload_offset(5, prefix="other")  # different recording → ignored
+    assert b.offset_ms == 100
+
+
 def test_unaligned_recording_falls_back(qtbot, recording, tmp_path):
     left, right, _ = recording
     (tmp_path / "rec_sync.json").write_text("{}")

@@ -447,6 +447,7 @@ class ReconTab(QWidget):
         view_split.addWidget(self._sensor_plots)
         view_split.setStretchFactor(0, 3)
         view_split.setStretchFactor(1, 2)
+        self._view_split = view_split
         right_layout.addWidget(view_split, 1)
 
         # Timeline + playback
@@ -708,6 +709,9 @@ class ReconTab(QWidget):
             self._right_meta_cache = meta
             self._right_meta_lbl.setStyleSheet("color: #888; font-size: 10px;")
             self._right_meta_lbl.setText(meta_text)
+        left, right = self.video_paths()
+        if left and right:
+            self.refresh_sensor_data()  # a recording's sensor data shows without pose3d
 
     def _find_last_recording(self) -> tuple[str, str] | None:
         """Return (left, right) paths of the most recent recording pair, or None.
@@ -1217,6 +1221,15 @@ class ReconTab(QWidget):
         if view is not None:
             self._sensor_plots.set_pose(view[0], world=view[1])
         self._sensor_plots.set_frame(self._slider.value())
+
+    def open_sensor_recording(self, prefix: str) -> str | None:
+        """Show a sensor-only Movesense recording (no video) in the plot panel."""
+        msg = self._sensor_plots.set_sensor_only(prefix)
+        self._log_msg(msg or f"No Movesense data found for {Path(prefix).name}")
+        if msg:
+            total = max(sum(self._view_split.sizes()), 400)
+            self._view_split.setSizes([total // 4, total - total // 4])
+        return msg
 
     def _log_view_summary(self, meta: dict) -> None:
         """Log what reached the 3D view, so an empty view explains itself."""

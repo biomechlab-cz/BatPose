@@ -2,8 +2,9 @@
 Joint-angle computation for biomechanical analysis (ADR-008).
 
 Public API:
-    ANGLE_DEFINITIONS    — list[AngleDef], single source of truth for which
-                           angles are computed and in what order
+    ANGLE_DEFINITIONS    — list[AngleDef], the geometric (3-point) set
+    ANATOMICAL_DEFINITIONS — clinical set (0 = upright standing)
+    ANGLE_SETS / angle_set / angle_definitions / angle_pairs — per convention
     compute_joint_angles — vectorised angle extraction from a [T, P, 17, 3]
                            pose array, returning [T, P, N_ANGLES] degrees
     compute_stats        — per-angle / per-person min, max, mean, ROM
@@ -46,10 +47,13 @@ class AngleDef:
     name: str  # display name (e.g. "L Knee Flex")
     indices: tuple[int, int, int] | None  # (A, B, C) COCO-17 indices or None
     side: str  # "left" | "right" | "centre" — used for default plot colours
+    #: How the value is computed (see :func:`_compute_one`).  Geometric angles
+    #: use "three_point" / "trunk_incl"; the anatomical set uses the others.
+    kind: str = "three_point"
 
 
-#: The full list of angles BatPose computes — order is significant; the
-#: third axis of :func:`compute_joint_angles` output indexes into this list.
+#: The geometric angle set — order is significant; the third axis of
+#: :func:`compute_joint_angles` output indexes into this list.
 ANGLE_DEFINITIONS: list[AngleDef] = [
     AngleDef("L Knee Flex", (11, 13, 15), "left"),
     AngleDef("R Knee Flex", (12, 14, 16), "right"),
@@ -59,7 +63,27 @@ ANGLE_DEFINITIONS: list[AngleDef] = [
     AngleDef("R Elbow Flex", (6, 8, 10), "right"),
     AngleDef("L Shoulder Flex", (11, 5, 7), "left"),
     AngleDef("R Shoulder Flex", (12, 6, 8), "right"),
-    AngleDef("Trunk Inclination", None, "centre"),
+    AngleDef("Trunk Inclination", None, "centre", "trunk_incl"),
+]
+
+#: Anatomical (clinical) angle set: 0° = upright standing, arms at the sides.
+#: For segment angles *indices* is (proximal, distal, unused) = the segment
+#: proximal→distal; flexion/abduction are positive.  See docs/angle_definitions.md.
+ANATOMICAL_DEFINITIONS: list[AngleDef] = [
+    AngleDef("L Knee Flexion", (11, 13, 15), "left", "flexion"),
+    AngleDef("R Knee Flexion", (12, 14, 16), "right", "flexion"),
+    AngleDef("L Hip Flexion", (11, 13, 13), "left", "sagittal"),
+    AngleDef("R Hip Flexion", (12, 14, 14), "right", "sagittal"),
+    AngleDef("L Hip Abduction", (11, 13, 13), "left", "abduction"),
+    AngleDef("R Hip Abduction", (12, 14, 14), "right", "abduction"),
+    AngleDef("L Elbow Flexion", (5, 7, 9), "left", "flexion"),
+    AngleDef("R Elbow Flexion", (6, 8, 10), "right", "flexion"),
+    AngleDef("L Shoulder Flexion", (5, 7, 7), "left", "sagittal"),
+    AngleDef("R Shoulder Flexion", (6, 8, 8), "right", "sagittal"),
+    AngleDef("L Shoulder Abduction", (5, 7, 7), "left", "frontal"),
+    AngleDef("R Shoulder Abduction", (6, 8, 8), "right", "frontal"),
+    AngleDef("Trunk Flexion", None, "centre", "trunk_flexion"),
+    AngleDef("Trunk Lateral Flexion", None, "centre", "trunk_lateral"),
 ]
 
 # Numerical floor used to keep the arccos argument inside [-1, 1] after
@@ -124,10 +148,95 @@ def _trunk_inclination(joints: np.ndarray, present: np.ndarray) -> tuple[np.ndar
     return angle.astype(np.float32), valid
 
 
-def compute_joint_angles(
-    joints3d: np.ndarray, conf3d: np.ndarray, min_conf: float = 0.0
+#: A planar-projection angle is undefined when the segment is nearly
+#: perpendicular to the plane; below this fraction of the segment length the
+#: projected angle is reported as NaN (≈ 72° out of plane).
+MIN_PROJECTION = 0.3
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    return v / (np.linalg.norm(v, axis=-1, keepdims=True) + _EPS)
+
+
+def _dot(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return np.einsum("...i,...i->...", a, b)
+
+
+def _trunk_frame(joints: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-frame trunk axes ``(right, up, anterior)``, each ``[T, P, 3]`` unit.
+
+    right = mean of hip and shoulder lines (L→R); up = mid-hip→mid-shoulder,
+    orthogonalised to right; anterior = up × right.
+    """
+    lh, rh = joints[..., 11, :], joints[..., 12, :]
+    ls, rs = joints[..., 5, :], joints[..., 6, :]
+    right = _unit((rh - lh) + (rs - ls))
+    up = 0.5 * (ls + rs) - 0.5 * (lh + rh)
+    up = _unit(up - _dot(up, right)[..., None] * right)
+    return right, up, np.cross(up, right)
+
+
+def _planar_angle(
+    v: np.ndarray, forward: np.ndarray, down: np.ndarray, ref_len: np.ndarray
 ) -> np.ndarray:
-    """Compute all angles in :data:`ANGLE_DEFINITIONS` for every frame/person.
+    """Angle of *v* in the plane (forward, down), measured from *down* towards
+    *forward*, in (−180, 180].  NaN when the projection is too short."""
+    f = _dot(v, forward)
+    d = _dot(v, down)
+    ang = np.degrees(np.arctan2(f, d))
+    return np.where(np.hypot(f, d) >= MIN_PROJECTION * ref_len, ang, np.nan)
+
+
+def _anatomical_angle(
+    adef: AngleDef, joints: np.ndarray, present: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    frame_ok = present[..., 5] & present[..., 6] & present[..., 11] & present[..., 12]
+    if adef.kind == "flexion":
+        a, b, c = adef.indices
+        angle = 180.0 - _three_point_angle(joints[..., a, :], joints[..., b, :], joints[..., c, :])
+        return angle, present[..., a] & present[..., b] & present[..., c]
+
+    if adef.kind in ("trunk_flexion", "trunk_lateral"):
+        mid_hip = 0.5 * (joints[..., 11, :] + joints[..., 12, :])
+        trunk = 0.5 * (joints[..., 5, :] + joints[..., 6, :]) - mid_hip
+        right_h = (joints[..., 12, :] - joints[..., 11, :]).copy()
+        right_h[..., 2] = 0.0  # pelvis heading in the horizontal plane
+        right_h = _unit(right_h)
+        z = np.zeros_like(right_h)
+        z[..., 2] = 1.0
+        ant_h = np.cross(z, right_h)
+        axis = ant_h if adef.kind == "trunk_flexion" else right_h
+        length = np.linalg.norm(trunk, axis=-1)
+        # angle measured from world +Z towards *axis* (0 = upright)
+        return _planar_angle(trunk, axis, z, length), frame_ok
+
+    p, d, _ = adef.indices
+    seg = joints[..., d, :] - joints[..., p, :]
+    length = np.linalg.norm(seg, axis=-1)
+    right, up, ant = _trunk_frame(joints)
+    out = -right if adef.side == "left" else right  # lateral, away from the midline
+    valid = frame_ok & present[..., p] & present[..., d]
+    if adef.kind == "sagittal":
+        return _planar_angle(seg, ant, -up, length), valid
+    if adef.kind == "frontal":
+        return _planar_angle(seg, out, -up, length), valid
+    if adef.kind == "abduction":
+        s = np.clip(_dot(seg, out) / (length + _EPS), -1.0, 1.0)
+        return np.degrees(np.arcsin(s)), valid
+    raise ValueError(f"unknown angle kind {adef.kind!r}")
+
+
+def compute_joint_angles(
+    joints3d: np.ndarray,
+    conf3d: np.ndarray,
+    min_conf: float = 0.0,
+    convention: str = "geometric",
+) -> np.ndarray:
+    """Compute all angles of the *convention* set for every frame/person.
+
+    ``convention`` is a key of :data:`ANGLE_SETS`: ``"geometric"`` (default,
+    :data:`ANGLE_DEFINITIONS`, unsigned 3-point angles) or ``"anatomical"``
+    (:data:`ANATOMICAL_DEFINITIONS`, clinical 0 = standing).
 
     Args:
         joints3d: ``[T, P, 17, 3]`` float — 3D positions in the **Z-up world
@@ -142,10 +251,11 @@ def compute_joint_angles(
                   user discard low-confidence keypoints interactively.
 
     Returns:
-        ``[T, P, len(ANGLE_DEFINITIONS)]`` float32 array of degrees.
+        ``[T, P, len(definitions)]`` float32 array of degrees.
         Entries are ``np.nan`` for frames in which any flanking joint of the
         corresponding angle is below the confidence threshold.
     """
+    definitions = angle_definitions(convention)
     joints3d = np.asarray(joints3d, dtype=np.float32)
     conf3d = np.asarray(conf3d, dtype=np.float32)
 
@@ -157,24 +267,29 @@ def compute_joint_angles(
         )
 
     T, P, J = conf3d.shape
-    N = len(ANGLE_DEFINITIONS)
+    N = len(definitions)
     out = np.full((T, P, N), np.nan, dtype=np.float32)
 
     # A joint is "present" when it was detected (conf > 0) AND clears the
     # requested threshold.  At min_conf=0 this is just conf > 0.
     present = (conf3d > 0.0) & (conf3d >= min_conf)
 
-    for k, adef in enumerate(ANGLE_DEFINITIONS):
-        if adef.indices is None:
+    for k, adef in enumerate(definitions):
+        if adef.indices is not None:
+            if max(adef.indices) >= J or min(adef.indices) < 0:
+                raise IndexError(f"Angle {adef.name!r} references joint index outside [0, {J})")
+        if adef.kind == "trunk_incl":
             # Trunk inclination — special case handled separately.
             angle, valid = _trunk_inclination(joints3d, present)
             out[..., k] = np.where(valid, angle, np.nan)
             continue
+        if adef.kind != "three_point":
+            with np.errstate(invalid="ignore"):
+                angle, valid = _anatomical_angle(adef, joints3d, present)
+            out[..., k] = np.where(valid, angle, np.nan).astype(np.float32)
+            continue
 
         a_idx, b_idx, c_idx = adef.indices
-        if max(a_idx, b_idx, c_idx) >= J or min(a_idx, b_idx, c_idx) < 0:
-            raise IndexError(f"Angle {adef.name!r} references joint index outside [0, {J})")
-
         angle = _three_point_angle(
             joints3d[..., a_idx, :],
             joints3d[..., b_idx, :],
@@ -255,6 +370,58 @@ ANGLE_PAIRS: list[tuple[int, int, str]] = [
     (4, 5, "Elbow"),
     (6, 7, "Shoulder"),
 ]
+
+#: Left/right pairs of :data:`ANATOMICAL_DEFINITIONS`.
+ANATOMICAL_PAIRS: list[tuple[int, int, str]] = [
+    (0, 1, "Knee Flex"),
+    (2, 3, "Hip Flex"),
+    (4, 5, "Hip Abd"),
+    (6, 7, "Elbow Flex"),
+    (8, 9, "Shoulder Flex"),
+    (10, 11, "Shoulder Abd"),
+]
+
+
+@dataclass(frozen=True)
+class AngleSet:
+    """One angle convention: its definitions, L/R pairs and a plot y-range."""
+
+    key: str
+    label: str
+    definitions: list[AngleDef]
+    pairs: list[tuple[int, int, str]]
+    y_range: tuple[float, float]
+
+
+ANGLE_SETS: dict[str, AngleSet] = {
+    "geometric": AngleSet(
+        "geometric", "Geometric (3-point)", ANGLE_DEFINITIONS, ANGLE_PAIRS, (0.0, 200.0)
+    ),
+    "anatomical": AngleSet(
+        "anatomical",
+        "Anatomical (clinical)",
+        ANATOMICAL_DEFINITIONS,
+        ANATOMICAL_PAIRS,
+        (-90.0, 190.0),
+    ),
+}
+
+
+def angle_set(convention: str = "geometric") -> AngleSet:
+    try:
+        return ANGLE_SETS[convention]
+    except KeyError:
+        raise ValueError(
+            f"unknown angle convention {convention!r}; expected one of {list(ANGLE_SETS)}"
+        ) from None
+
+
+def angle_definitions(convention: str = "geometric") -> list[AngleDef]:
+    return angle_set(convention).definitions
+
+
+def angle_pairs(convention: str = "geometric") -> list[tuple[int, int, str]]:
+    return angle_set(convention).pairs
 
 
 def compute_symmetry_index(left_val: float, right_val: float) -> float | None:

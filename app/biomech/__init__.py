@@ -5,11 +5,18 @@ scripts and unit tests.
 """
 
 from .angles import (
+    ANATOMICAL_DEFINITIONS,
+    ANATOMICAL_PAIRS,
     ANGLE_DEFINITIONS,
     ANGLE_PAIRS,
+    ANGLE_SETS,
     AngleDef,
+    AngleSet,
     AngleStats,
     ExtendedAngleStats,
+    angle_definitions,
+    angle_pairs,
+    angle_set,
     compute_extended_stats,
     compute_joint_angles,
     compute_stats,
@@ -18,11 +25,18 @@ from .angles import (
 from .export import angles_to_csv
 
 __all__ = [
+    "ANATOMICAL_DEFINITIONS",
+    "ANATOMICAL_PAIRS",
     "ANGLE_DEFINITIONS",
     "ANGLE_PAIRS",
+    "ANGLE_SETS",
     "AngleDef",
+    "AngleSet",
     "AngleStats",
     "ExtendedAngleStats",
+    "angle_definitions",
+    "angle_pairs",
+    "angle_set",
     "compute_extended_stats",
     "compute_joint_angles",
     "compute_stats",

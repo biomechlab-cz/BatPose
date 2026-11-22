@@ -417,6 +417,9 @@ class CaptureTab(QWidget):
         self._coordsys_pairs = None
         self._coordsys_future = None
 
+    def _capture_out_folder(self) -> str:
+        return self._out_edit.text().strip() or "capture"
+
     def set_project_dir(self, path: str) -> None:
         self._project_dir = path
         self._out_edit.setText(str(Path(path) / "capture"))
@@ -896,6 +899,7 @@ class CaptureTab(QWidget):
 
         # Movesense sensor: onboard log started together with the recording.
         self._movesense = MovesensePanel()
+        self._movesense.folder_provider = self._capture_out_folder
         ctrl_layout.addWidget(self._movesense)
 
         # Camera crop (sensor ROI) + detection masks, edited on a live snapshot.

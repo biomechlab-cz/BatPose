@@ -99,6 +99,7 @@ class SyncRunner:
 
     def __init__(self):
         self._loop = asyncio.new_event_loop()
+        self._deferred: list[Callable[[], None]] = []
 
     def submit(self, coro: Coroutine, on_done: Done = None, on_error: Failed = None) -> None:
         try:
@@ -106,15 +107,27 @@ class SyncRunner:
         except Exception as exc:
             if on_error is not None:
                 on_error(exc)
+            self._flush()
             return
         if on_done is not None:
             on_done(result)
+        self._flush()
 
     def call_in_gui(self, fn: Callable[[], None]) -> None:
-        fn()
+        # Like the real runner: never run GUI code inside the loop's callbacks.
+        if self._loop.is_running():
+            self._deferred.append(fn)
+        else:
+            fn()
+
+    def _flush(self) -> None:
+        while self._deferred:
+            self._deferred.pop(0)()
 
     def run_blocking(self, coro: Coroutine, timeout: float = 3.0):
-        return self._loop.run_until_complete(coro)
+        result = self._loop.run_until_complete(coro)
+        self._flush()
+        return result
 
     def shutdown(self) -> None:
         if not self._loop.is_closed():

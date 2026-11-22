@@ -83,6 +83,11 @@ class LogConfig:
             paths.append("/Meas/HR")
         return paths
 
+    def stream_paths(self) -> list[str]:
+        """Subscription paths for live streaming: as :meth:`paths`, but raw ECG
+        (``/Meas/ECG/<hz>``, int32 samples) whose payload layout is known."""
+        return [p[: -len("/mV")] if p.endswith("/mV") else p for p in self.paths()]
+
     def warnings(self) -> list[str]:
         out = []
         if self.ecg_hz and self.ecg_hz not in ECG_RATES:
@@ -123,6 +128,10 @@ class SessionRecord:
     time_detailed_stop_hex: str | None = None
     offset_ms: float = 0.0
     events: list[dict] = field(default_factory=list)
+    #: "onboard" (sensor log, downloaded later) or "stream" (live BLE, saved npz)
+    mode: str = "onboard"
+    #: True when no video was recorded with this session
+    sensor_only: bool = False
     version: int = 1
 
     @classmethod
@@ -146,12 +155,22 @@ class MovesenseSession:
     # ── construction / persistence ──────────────────────────────────────────
 
     @classmethod
-    def new(cls, prefix: str, serial: str, config: LogConfig, **kw) -> MovesenseSession:
+    def new(
+        cls,
+        prefix: str,
+        serial: str,
+        config: LogConfig,
+        sensor_only: bool = False,
+        mode: str = "onboard",
+        **kw,
+    ) -> MovesenseSession:
         rec = SessionRecord(
             serial=serial.strip(),
             prefix=os.path.basename(prefix),
             config=asdict(config),
-            paths=config.paths(),
+            paths=config.paths() if mode == "onboard" else config.stream_paths(),
+            sensor_only=sensor_only,
+            mode=mode,
         )
         return cls(sidecar_path(prefix), rec, **kw)
 
@@ -333,6 +352,93 @@ class MovesenseSession:
                 self.save()
         return self.file_paths()
 
+    # ── live streaming ──────────────────────────────────────────────────────
+
+    async def start_stream(self, recorder, dev: MovesenseDevice | None) -> None:
+        """Subscribe the session's paths on a connected *dev*; samples go to *recorder*
+        (:class:`app.movesense.stream.StreamRecorder`)."""
+        if self.state != State.NEW:
+            raise RuntimeError(f"session already {self.state.value}")
+        if dev is None or not dev.connected:
+            raise RuntimeError("streaming needs a connected sensor - press Connect first")
+        info = await dev.hello()
+        self.record.device_info = info.as_dict()
+        self._stream_dev, self._recorder, self._refs = dev, recorder, []
+        try:
+            for path in self.record.paths:
+                ref = await dev.subscribe(
+                    path, lambda payload, p=path: recorder.on_packet(p, payload)
+                )
+                self._refs.append(ref)
+        except Exception:
+            await self._unsubscribe_all()
+            raise
+        self._event(f"streaming started: {', '.join(self.record.paths)}")
+        self._set_state(State.LOGGING)
+
+    async def _unsubscribe_all(self) -> None:
+        dev = getattr(self, "_stream_dev", None)
+        for ref in getattr(self, "_refs", []):
+            if dev is not None and dev.connected:
+                with contextlib.suppress(Exception):
+                    await dev.unsubscribe(ref)
+        self._refs = []
+
+    async def stop_stream(self):
+        """Unsubscribe (if still connected) and save what was received to the npz."""
+        from app.movesense.data import npz_path, save_npz
+
+        if self.state != State.LOGGING or getattr(self, "_recorder", None) is None:
+            raise RuntimeError("no stream running")
+        await self._unsubscribe_all()
+        rec = self._recorder
+        rec.close()
+        data = rec.to_data(
+            meta={
+                "serial": self.record.serial,
+                "device_info": self.record.device_info,
+                "files": [],
+            }
+        )
+        stats = data.meta.get("stream_stats", {})
+        lost = ", ".join(f"{k} {v['lost_pct']:.1f}% lost" for k, v in stats.items())
+        self._event(f"streaming stopped ({lost or 'no data'})")
+        self._set_state(State.DOWNLOADED)
+        # after the sidecar, so the npz is never older than it
+        save_npz(npz_path(os.path.join(self.folder, self.record.prefix)), data)
+        self._recorder = None
+        return data
+
+    @classmethod
+    async def download_existing(
+        cls,
+        prefix: str,
+        serial: str,
+        log_id: int,
+        connect: Callable[[str], MovesenseDevice] = default_device,
+        dev: MovesenseDevice | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> MovesenseSession:
+        """Save a log already on the sensor as a sensor-only recording.
+
+        No clock anchors exist for it, so its timing is the sensor's UTC clock.
+        """
+        rec = SessionRecord(serial=serial.strip(), prefix=os.path.basename(prefix))
+        rec.sensor_only = True
+        session = cls(sidecar_path(prefix), rec, connect=connect)
+        os.makedirs(session.folder, exist_ok=True)
+        path = os.path.join(session.folder, f"{rec.prefix}_movesense_log{log_id}.sbem")
+        cb = (lambda n: progress(n, log_id)) if progress else None
+        async with session._open(dev) as dev:
+            info = await dev.hello()
+            rec.device_info = info.as_dict()
+            size = await dev.fetch_log(log_id, path, progress=cb)
+        rec.log_ids = [log_id]
+        rec.files = [os.path.basename(_fix_extension(path))]
+        session._event(f"downloaded existing log {log_id} ({size / 1024:.1f} kB)")
+        session._set_state(State.DOWNLOADED)
+        return session
+
 
 def _fix_extension(path: str) -> str:
     """The simulator serves JSON; name it accordingly so converters pick it up."""
@@ -354,8 +460,12 @@ def find_pending(folder: str) -> list[str]:
     for p in sorted(glob.glob(os.path.join(folder, f"*{SIDECAR_SUFFIX}"))):
         try:
             with open(p, encoding="utf-8") as fh:
-                if json.load(fh).get("state") in (State.LOGGING.value, State.STOPPED.value):
-                    out.append(p)
+                rec = json.load(fh)
+            # an interrupted live stream has nothing on the sensor to download
+            if rec.get("mode", "onboard") != "onboard":
+                continue
+            if rec.get("state") in (State.LOGGING.value, State.STOPPED.value):
+                out.append(p)
         except (OSError, ValueError):
             continue
     return out

@@ -7,8 +7,11 @@ Validates the onboard-logging cycle BatPose uses, on a real sensor:
     #   ... walk out of BLE range and back ...
     uv run python scripts/movesense_check.py download --out data/ms_test [--erase]
     uv run python scripts/movesense_check.py erase    -s 123456
+    uv run python scripts/movesense_check.py stream   -s 123456 --seconds 10 [--out data/ms_s]
 
-``start`` writes ``<out>_movesense.json``; ``download`` reads it back, so the
+``stream`` subscribes live and prints rates / packet loss / decode errors and
+the first decoded values (checks the payload layouts; ``--out`` also saves the
+npz and a raw dump of every notification).  ``start`` writes ``<out>_movesense.json``; ``download`` reads it back, so the
 two can run in separate processes (as after a BatPose restart).  Use serial
 ``SIM…`` to exercise the flow without hardware (single process only).
 Requires ``uv pip install bleak`` (or the ``movesense`` extra).
@@ -54,9 +57,41 @@ def parse_config(args) -> LogConfig:
     )
 
 
+async def stream(serial: str, cfg: LogConfig, seconds: float, out: str | None) -> None:
+    from app.movesense.stream import StreamRecorder
+
+    paths = cfg.stream_paths()
+    async with default_device(serial) as dev:
+        await dev.hello()
+        if out:
+            s = MovesenseSession.new(out, serial, cfg, sensor_only=True, mode="stream", log=say)
+            rec = StreamRecorder(s.record.paths, raw_path=f"{out}_movesense_stream_raw.bin")
+            await s.start_stream(rec, dev)
+        else:
+            rec = StreamRecorder(paths)
+            for path in paths:
+                await dev.subscribe(path, lambda b, p=path: rec.on_packet(p, b))
+        for _ in range(int(seconds)):
+            await asyncio.sleep(1.0)
+            line = "  ".join(
+                f"{k}: {st['hz']:.0f} Hz {st['lost_pct']:.1f}% lost"
+                for k, st in rec.stats().items()
+            )
+            say(line)
+        if out:
+            await s.stop_stream()
+            say(f"saved {out}_movesense.npz")
+    for k, (x, v) in rec.snapshot(seconds + 1).items():
+        say(f"{k}: first values {v[:3].tolist()}")
+    errors = {p: n for p, n in rec.decode_errors.items() if n}
+    say(f"decode errors: {errors or 'none'} {rec.last_error}")
+    rec.close()
+
+
 async def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("command", choices=["status", "start", "check", "download", "erase"])
+    p.add_argument("command", choices=["status", "start", "check", "download", "erase", "stream"])
+    p.add_argument("--seconds", type=float, default=10.0, help="stream duration")
     p.add_argument("-s", "--serial", help="sensor serial (or its last digits)")
     p.add_argument("--out", help="output prefix, e.g. data/ms_test/rec1")
     p.add_argument("--ecg", default="250")
@@ -68,6 +103,8 @@ async def main() -> None:
 
     if a.command == "status":
         await status(a.serial)
+    elif a.command == "stream":
+        await stream(a.serial, parse_config(a), a.seconds, a.out)
     elif a.command == "erase":
         async with default_device(a.serial) as dev:
             await dev.erase_logs()

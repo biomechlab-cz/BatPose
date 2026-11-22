@@ -53,6 +53,12 @@ class MainWindow(QMainWindow):
 
         file_menu.addSeparator()
 
+        act_sensor = file_menu.addAction("Open &sensor recording…")
+        act_sensor.setToolTip(
+            "Open a Movesense recording (*_movesense.json), e.g. a sensor-only log"
+        )
+        act_sensor.triggered.connect(self._on_open_sensor_recording)
+
         act_export = file_menu.addAction("&Export CSV…")
         act_export.setShortcut(QKeySequence("Ctrl+E"))
         act_export.triggered.connect(self._on_export_csv)
@@ -128,10 +134,11 @@ class MainWindow(QMainWindow):
         self._recon_tab._play_btn.toggled.connect(self._on_recon_play_toggled)
         self._analysis_tab._play_btn.toggled.connect(self._on_analysis_play_toggled)
         self._capture_tab.recording_saved.connect(self._on_recording_saved)
-        # A Movesense log downloaded in the Capture tab → refresh the 3D view's plots.
-        self._capture_tab._movesense.downloaded.connect(
-            lambda _p: self._recon_tab.refresh_sensor_data()
-        )
+        # A Movesense log downloaded in the Capture tab → refresh the plots.
+        self._capture_tab._movesense.downloaded.connect(self._on_sensor_downloaded)
+        # The manual sensor offset is shared by the Recon and Analysis plots.
+        self._recon_tab._sensor_plots.offset_changed.connect(self._on_recon_sensor_offset)
+        self._analysis_tab.sensor_plots.offset_changed.connect(self._on_analysis_sensor_offset)
 
         # Status bar
         self._status = QStatusBar()
@@ -211,10 +218,67 @@ class MainWindow(QMainWindow):
         the Analysis 2D preview always shows the correct source recordings.
         """
         self._analysis_tab.load_pose3d(pose3d_path)
-        self._analysis_tab.set_video_paths(
-            self._recon_tab._left_edit.text().strip(),
-            self._recon_tab._right_edit.text().strip(),
+        left = self._recon_tab._left_edit.text().strip()
+        right = self._recon_tab._right_edit.text().strip()
+        self._analysis_tab.set_video_paths(left, right)
+        self._analysis_tab.set_sensor_recording(left, right)
+
+    # ------------------------------------------------------------------
+    # Movesense recordings
+    # ------------------------------------------------------------------
+
+    def _on_open_sensor_recording(self) -> None:
+        from app.movesense.session import SIDECAR_SUFFIX
+
+        start = ""
+        if getattr(self, "_project_dir", None):
+            cap = Path(self._project_dir) / "capture"
+            start = str(cap if cap.is_dir() else self._project_dir)
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open sensor recording",
+            start,
+            f"Movesense recording (*{SIDECAR_SUFFIX})",
         )
+        if path:
+            self.open_sensor_recording(path[: -len(SIDECAR_SUFFIX)])
+
+    def open_sensor_recording(self, prefix: str) -> None:
+        """Show a Movesense recording without video in the Recon and Analysis tabs."""
+        msg = self._recon_tab.open_sensor_recording(prefix)
+        self._analysis_tab.open_sensor_recording(prefix)
+        self._tabs.setCurrentWidget(self._recon_tab)
+        self._status.showMessage(msg or f"No Movesense data in {Path(prefix).name}")
+
+    def _on_recon_sensor_offset(self, ms: float) -> None:
+        src = self._recon_tab._sensor_plots
+        self._analysis_tab.sensor_plots.reload_offset(ms, src.prefix)
+
+    def _on_analysis_sensor_offset(self, ms: float) -> None:
+        src = self._analysis_tab.sensor_plots
+        self._recon_tab._sensor_plots.reload_offset(ms, src.prefix)
+
+    def _on_sensor_downloaded(self, sidecar: str) -> None:
+        from app.movesense.session import SIDECAR_SUFFIX, MovesenseSession
+
+        try:
+            sensor_only = MovesenseSession.load(sidecar).record.sensor_only
+        except (OSError, ValueError, TypeError):
+            sensor_only = False
+        if sensor_only:
+            prefix = sidecar[: -len(SIDECAR_SUFFIX)]
+            self._recon_tab.open_sensor_recording(prefix)
+            if not self._analysis_tab._pose3d_path:  # never drop a loaded pose
+                self._analysis_tab.open_sensor_recording(prefix)
+            self._status.showMessage(
+                f"Sensor recording {Path(prefix).name} downloaded — open the "
+                "Reconstruction or Analysis tab to view it."
+            )
+            return
+        self._recon_tab.refresh_sensor_data()
+        left, right = self._recon_tab.video_paths()
+        if self._analysis_tab._pose3d_path:
+            self._analysis_tab.set_sensor_recording(left, right)
 
     def _on_calib_saved(self, path: str) -> None:
         self._status.showMessage(f"Calibration saved: {path}")

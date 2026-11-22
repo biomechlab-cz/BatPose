@@ -128,6 +128,9 @@ class MovesenseDevice:
         self._data: dict[int, Callable[[bytes], None]] = {}
         self._no_status: set[int] = set()
         self._subs: set[int] = set()
+        from app.movesense.stream import Reassembler
+
+        self._reasm = Reassembler()  # DATA + DATA_PART2 for subscriptions
         self._ref = 0
 
     # ── connection ──────────────────────────────────────────────────────────
@@ -192,7 +195,12 @@ class MovesenseDevice:
                 fut.set_result(note)
         elif note.is_data:
             handler = self._data.get(ref)
-            if handler is not None:
+            if handler is None:
+                return
+            if ref in self._subs:  # subscription: join split packets first
+                for payload in self._reasm.feed(data[0], ref, note.payload):
+                    handler(payload)
+            else:  # log fetch: chunks carry their own offset
                 handler(note.payload)
 
     # ── request plumbing ────────────────────────────────────────────────────

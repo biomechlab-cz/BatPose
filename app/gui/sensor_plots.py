@@ -6,6 +6,11 @@ shift them with an offset (spinbox, ±10/±100 ms buttons, or "Drag to shift"),
 which is saved in ``<prefix>_movesense.json``.  When the clock chain is not
 available (older recordings) samples start at x = 0 and only the offset aligns
 them.
+
+Sensor-only recordings (:meth:`SensorPlotsWidget.set_sensor_only`) have no
+video: x = seconds from the first sample, with no frame cursor.  The Analysis tab
+links the X axis to its angle plot (:meth:`~SensorPlotsWidget.link_x`) and uses
+the selection region (:meth:`~SensorPlotsWidget.set_region`) for segment stats.
 """
 
 from __future__ import annotations
@@ -43,18 +48,33 @@ _TORSO = (5, 6, 11, 12)
 
 
 class _ShiftViewBox(pg.ViewBox):
-    """In shift mode a left-drag moves the sensor data (offset) instead of panning."""
+    """Left-drag: shift mode moves the sensor data (offset); select mode draws the
+    region; otherwise the normal pyqtgraph pan.  Ctrl+drag always pans."""
 
     def __init__(self, owner: SensorPlotsWidget):
         super().__init__()
         self._owner = owner
+        self._anchor: float | None = None
 
     def mouseDragEvent(self, ev, axis=None):
-        if self._owner.shift_mode and ev.button() == Qt.MouseButton.LeftButton:
+        left = ev.button() == Qt.MouseButton.LeftButton
+        ctrl = bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        if self._owner.shift_mode and left and not ctrl:
             ev.accept()
             p0 = self.mapSceneToView(ev.lastScenePos()).x()
             p1 = self.mapSceneToView(ev.scenePos()).x()
             self._owner.nudge_offset((p1 - p0) * 1000.0, save=ev.isFinish())
+            return
+        if self._owner.region_select and left and not ctrl:
+            ev.accept()
+            x = float(self.mapSceneToView(ev.scenePos()).x())
+            if ev.isStart() or self._anchor is None:
+                self._anchor = x
+            lo, hi = sorted((self._anchor, x))
+            if hi > lo:
+                self._owner.set_region(lo, hi, emit=True)
+            if ev.isFinish():
+                self._anchor = None
             return
         super().mouseDragEvent(ev, axis)
 
@@ -62,6 +82,8 @@ class _ShiftViewBox(pg.ViewBox):
 class SensorPlotsWidget(QWidget):
     seek_frame = Signal(int)
     offset_changed = Signal(float)  # ms
+    #: the selection region changed (x seconds), from a drag on the plots
+    region_changed = Signal(float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -73,6 +95,11 @@ class SensorPlotsWidget(QWidget):
         self._fps = 30.0
         self._frame = 0
         self._pose_trace: np.ndarray | None = None
+        self._sensor_only = False
+        self._x_link: pg.PlotItem | None = None
+        #: when True a left-drag on the plots draws the selection region
+        self.region_select = False
+        self._region: tuple[float, float] | None = None
         self._build()
         self.setVisible(False)
 
@@ -153,6 +180,8 @@ class SensorPlotsWidget(QWidget):
 
         self._plots: dict[str, pg.PlotItem] = {}
         self._cursors: dict[str, pg.InfiniteLine] = {}
+        self._regions: dict[str, pg.LinearRegionItem] = {}
+        self._region_sync = False
         for key, label, unit in _PLOTS:
             plot = pg.PlotItem(viewBox=_ShiftViewBox(self))
             plot.setLabel("left", label, units=None)
@@ -166,8 +195,15 @@ class SensorPlotsWidget(QWidget):
                 angle=90, movable=False, pen=pg.mkPen("w", width=1, style=Qt.PenStyle.DashLine)
             )
             plot.addItem(cursor, ignoreBounds=True)
+            region = pg.LinearRegionItem(
+                [0, 1], brush=pg.mkBrush(255, 255, 100, 40), pen=pg.mkPen("y", width=1)
+            )
+            region.setVisible(False)
+            region.sigRegionChanged.connect(self._on_region_item_changed)
+            plot.addItem(region, ignoreBounds=True)
             self._plots[key] = plot
             self._cursors[key] = cursor
+            self._regions[key] = region
         self._glw.scene().sigMouseClicked.connect(self._on_click)
 
     @property
@@ -182,10 +218,23 @@ class SensorPlotsWidget(QWidget):
     def data(self) -> msdata.MovesenseData | None:
         return self._data
 
+    @property
+    def prefix(self) -> str | None:
+        return self._prefix
+
+    @property
+    def sensor_only(self) -> bool:
+        return self._sensor_only
+
+    @property
+    def session(self):
+        return self._session
+
     # ── loading ─────────────────────────────────────────────────────────────
 
     def clear(self) -> None:
         self._data = self._session = self._prefix = None
+        self._sensor_only = False
         self.setVisible(False)
 
     def set_recording(
@@ -198,6 +247,7 @@ class SensorPlotsWidget(QWidget):
         if not video_left or not video_right:
             self.clear()
             return None
+        self._set_sensor_only(False)
         self._prefix = recording_prefix(video_left, video_right)
         frame_unix = msdata.video_frame_unix_ns(
             timestamps_path(video_left, video_right), sync_summary_path(video_left, video_right)
@@ -209,6 +259,81 @@ class SensorPlotsWidget(QWidget):
             self._t0_unix = None
             self._frame_x = np.arange(max(n_frames, 1), dtype=np.float64) / self._fps
         return self._load()
+
+    def set_sensor_only(self, prefix: str) -> str | None:
+        """Show a recording that has no video (x = seconds from the first sample)."""
+        self._set_sensor_only(True)
+        self._prefix = prefix
+        self._frame_x = None
+        self._t0_unix = None
+        self._pose_trace = None
+        msg = self._load()
+        if self._data is not None and self._data.aligned:
+            firsts = [int(t[0]) for t in self._data.t_unix_ns.values() if len(t)]
+            self._t0_unix = min(firsts) if firsts else None
+            self._redraw()
+        for p in self._plots.values():
+            p.enableAutoRange(x=True)
+        return msg
+
+    def _set_sensor_only(self, on: bool) -> None:
+        self._sensor_only = on
+        self._pose_check.setVisible(not on)
+        self._window_combo.setEnabled(not on and self._x_link is None)
+        for c in self._cursors.values():
+            c.setVisible(not on)
+
+    def link_x(self, plot: pg.PlotItem | None) -> None:
+        """Link the X axis to an external plot (Analysis angle plot)."""
+        self._x_link = plot
+        self._window_combo.setEnabled(plot is None and not self._sensor_only)
+        self._relayout()
+
+    def reload_offset(self, ms: float, prefix: str | None = None) -> None:
+        """Another view changed the offset of *prefix*: mirror it without saving."""
+        if self._data is None or (prefix is not None and prefix != self._prefix):
+            return
+        if self._session is not None:
+            self._session.record.offset_ms = ms
+        self._offset_spin.blockSignals(True)
+        self._offset_spin.setValue(ms)
+        self._offset_spin.blockSignals(False)
+        self._redraw()
+
+    def stream_x(self, kind: str) -> np.ndarray | None:
+        """x (seconds, offset applied) of every sample of *kind*, or None."""
+        if self._data is None or kind not in self._data.streams:
+            return None
+        return self._x_of(kind)
+
+    # ── selection region ────────────────────────────────────────────────────
+
+    @property
+    def region(self) -> tuple[float, float] | None:
+        return self._region
+
+    def set_region(self, lo: float, hi: float, emit: bool = False) -> None:
+        self._region = (lo, hi)
+        self._region_sync = True
+        try:
+            for r in self._regions.values():
+                r.setRegion((lo, hi))
+                r.setVisible(True)
+        finally:
+            self._region_sync = False
+        if emit:
+            self.region_changed.emit(lo, hi)
+
+    def clear_region(self) -> None:
+        self._region = None
+        for r in self._regions.values():
+            r.setVisible(False)
+
+    def _on_region_item_changed(self, item) -> None:
+        if self._region_sync:
+            return
+        lo, hi = item.getRegion()
+        self.set_region(float(lo), float(hi), emit=True)
 
     def _load(self) -> str | None:
         try:
@@ -229,8 +354,12 @@ class SensorPlotsWidget(QWidget):
         self._offset_spin.blockSignals(True)
         self._offset_spin.setValue(offset)
         self._offset_spin.blockSignals(False)
-        aligned = self._data.aligned and self._t0_unix is not None
-        how = "clock-aligned" if aligned else "NOT clock-aligned (use the offset)"
+        if self._sensor_only:
+            anchored = self._data.meta.get("clock_anchored", False)
+            how = "sensor only" + ("" if anchored else ", sensor clock")
+        else:
+            aligned = self._data.aligned and self._t0_unix is not None
+            how = "clock-aligned" if aligned else "NOT clock-aligned (use the offset)"
         self._title.setText(
             f"Movesense {self._data.meta.get('serial', '')} · {how} · {self._data.summary()}"
         )
@@ -282,6 +411,7 @@ class SensorPlotsWidget(QWidget):
             self._glw.addItem(self._plots[k], row=row, col=0)
             if first is None:
                 first = self._plots[k]
+                first.setXLink(self._x_link)
             else:
                 self._plots[k].setXLink(first)
             self._plots[k].getAxis("bottom").setStyle(showValues=row == len(shown) - 1)
@@ -345,6 +475,8 @@ class SensorPlotsWidget(QWidget):
         x = self.frame_x(frame)
         for c in self._cursors.values():
             c.setValue(x)
+        if self._sensor_only or self._x_link is not None:
+            return
         win = _WINDOWS[self._window_combo.currentText()]
         shown = [k for k in self._plots if self._plots[k].scene() is not None]
         if win > 0 and shown:
@@ -353,7 +485,12 @@ class SensorPlotsWidget(QWidget):
     # ── interaction ─────────────────────────────────────────────────────────
 
     def _on_click(self, ev) -> None:
-        if self.shift_mode or self._data is None or ev.button() != Qt.MouseButton.LeftButton:
+        if (
+            self.shift_mode
+            or self._sensor_only
+            or self._data is None
+            or ev.button() != Qt.MouseButton.LeftButton
+        ):
             return
         for plot in self._plots.values():
             if plot.scene() is not None and plot.sceneBoundingRect().contains(ev.scenePos()):

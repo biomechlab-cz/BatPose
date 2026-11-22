@@ -70,4 +70,12 @@ def _isolated_board_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(
         movesense_panel, "app_settings", lambda: QSettings(ini, QSettings.IniFormat)
     )
+    import app.gui.analysis_tab as analysis_tab
+
+    monkeypatch.setattr(analysis_tab, "app_settings", lambda: QSettings(ini, QSettings.IniFormat))
+    # Never restore/overwrite the developer's real ~/.config/BatPose/session.json
+    # (it points at real projects; restoring them made MainWindow tests crash).
+    import app.gui.main_window as main_window
+
+    monkeypatch.setattr(main_window, "_SESSION_FILE", tmp_path / "session.json")
     yield

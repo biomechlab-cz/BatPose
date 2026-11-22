@@ -149,6 +149,9 @@ def load_for_prefix(prefix: str) -> tuple[MovesenseData, MovesenseSession | None
     sidecar = f"{prefix}{SIDECAR_SUFFIX}"
     session = MovesenseSession.load(sidecar) if os.path.isfile(sidecar) else None
     npz = npz_path(prefix)
+    if session is not None and session.record.mode == "stream":
+        # streamed data exists only as the npz (nothing to rebuild it from)
+        return (load_npz(npz), session) if os.path.isfile(npz) else None
     if os.path.isfile(npz) and (
         session is None or os.path.getmtime(npz) >= os.path.getmtime(sidecar)
     ):

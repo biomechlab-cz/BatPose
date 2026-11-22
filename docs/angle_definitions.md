@@ -4,7 +4,20 @@ Reference for researchers interpreting BatPose joint angles. This documents
 *exactly* what each angle is, as implemented in
 [`app/biomech/angles.py`](../app/biomech/angles.py) — not a general convention.
 
-BatPose reports **nine** angles per person per frame, in this fixed order
+The Analysis tab offers two conventions (the **Convention** box, remembered
+between sessions):
+
+- **Geometric (3-point)**, the default: nine unsigned 3-D angles, described
+  first below.
+- **Anatomical (clinical)**: fourteen signed angles where 0° is upright
+  standing. See [Anatomical convention](#anatomical-convention).
+
+CSV exports use the angle names of the active convention, so a file always says
+which convention it holds. In code: `compute_joint_angles(..., convention="anatomical")`.
+
+## Geometric convention
+
+BatPose reports **nine** geometric angles per person per frame, in this fixed order
 (the third axis of `compute_joint_angles()` output):
 
 | # | Name | Type | Vertex | Segments compared | COCO-17 landmarks (A, B, C) |
@@ -73,6 +86,47 @@ angle is taken against the **world vertical (+Z)** axis:
   of the floor); without it, +Z is the viewer's Z-up-swapped camera axis, which
   only approximates gravity to the extent the cameras were level. For
   gravity-referenced trunk lean, set the floor coordinate system.
+
+## Anatomical convention
+
+0° = upright standing with the arms hanging at the sides. Flexion and abduction
+are positive. Implemented in `ANATOMICAL_DEFINITIONS` (`app/biomech/angles.py`).
+
+**Trunk frame.** Computed per frame from both hips and both shoulders. If any of
+the four is missing, every angle that needs the frame is NaN.
+
+- *right* = mean of the hip line and the shoulder line (left → right).
+- *up* = mid-hip → mid-shoulder, made perpendicular to *right*.
+- *anterior* = *up* × *right*.
+
+Limb angles are measured relative to the trunk, so they do not depend on the
+camera or the floor frame. COCO-17 has no pelvis markers, so hip angles are
+thigh-vs-trunk angles, not thigh-vs-pelvis.
+
+| # | Name | Definition | Sign |
+|---|------|------------|------|
+| 0, 1 | L/R Knee Flexion | 180° − 3-point knee angle (hip, knee, ankle) | 0 straight, + bent |
+| 2, 3 | L/R Hip Flexion | thigh (hip→knee) projected on the trunk sagittal plane, angle from *down* (−up) towards *anterior* | + flexion, − extension |
+| 4, 5 | L/R Hip Abduction | asin(thigĥ · *out*), where *out* = lateral, away from the midline | + abduction, − adduction |
+| 6, 7 | L/R Elbow Flexion | 180° − 3-point elbow angle | 0 straight, + bent |
+| 8, 9 | L/R Shoulder Flexion | upper arm (shoulder→elbow) on the trunk sagittal plane, from *down* towards *anterior* | + flexion (180 overhead), − extension |
+| 10, 11 | L/R Shoulder Abduction | upper arm on the trunk frontal plane, from *down* towards *out* | + abduction (180 overhead) |
+| 12 | Trunk Flexion | trunk (mid-hip→mid-shoulder) vs world +Z, in the sagittal plane of the horizontal pelvis heading | + forward lean |
+| 13 | Trunk Lateral Flexion | same, in the frontal plane | + lean to the right |
+
+- **Undefined projections.** A planar angle is undefined when the segment is
+  almost perpendicular to the plane. Shoulder flexion with the arm straight out
+  to the side is one example. These angles are NaN when the projection is
+  shorter than 0.3 × the segment length (about 72° out of the plane).
+- **Ranges.** Planar angles lie in (−180°, 180°]. Hip abduction lies in
+  [−90°, 90°].
+- **Trunk angles need true vertical.** Like Trunk Inclination, they depend on
+  world +Z, so set the floor coordinate system.
+- **Symmetry index.** The SI is computed per pair as usual. For signed angles
+  whose means are near 0, such as abduction, the SI is unstable; read the
+  Mean/ROM columns instead.
+- **Not available.** There is no ankle angle and no axial rotation, because
+  COCO-17 has no foot or hand-orientation landmarks.
 
 ## Coordinate frame
 
