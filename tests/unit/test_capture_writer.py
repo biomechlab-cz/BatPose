@@ -226,6 +226,9 @@ class TestGapsStayAligned:
         summary = json.loads(Path(CaptureWorker._sync_summary_path(out_l, out_r)).read_text())
         assert summary["frames"] == 20 and summary["invalid_left"] == 2
         assert summary["clock_alignment"] == "simulated"
+        # wall-clock anchor for aligning external sensors (Movesense)
+        assert summary["rec_start_unix_ns"] > 1_600_000_000 * 10**9
+        assert isinstance(summary["rec_start_perf_ns"], int)
 
     def test_queue_full_writes_gap_frames(self, tmp_path, monkeypatch):
         monkeypatch.setattr(CaptureWorker, "_WRITE_QUEUE_FRAMES", 0)  # always "full"

@@ -49,6 +49,7 @@ from app.capture.preprocess import PreprocessSettings
 
 from .board_widget import BoardConfigWidget
 from .intrinsics_widget import IntrinsicsSourceWidget
+from .movesense_panel import MovesensePanel
 from .viewer3d import COCO17_EDGES, SkeletonViewer3D
 from .workers import CaptureWorker
 
@@ -410,6 +411,7 @@ class CaptureTab(QWidget):
         self._detect_pool.shutdown(wait=False)
         CaptureTab._detect_lr_pool.shutdown(wait=False)
         self._pool_shutdown = True
+        self._movesense.shutdown()
         # Drop any in-flight "Set coordinate system" work.
         self._coordsys_poll.stop()
         self._coordsys_pairs = None
@@ -418,6 +420,7 @@ class CaptureTab(QWidget):
     def set_project_dir(self, path: str) -> None:
         self._project_dir = path
         self._out_edit.setText(str(Path(path) / "capture"))
+        self._movesense.set_folder(self._out_edit.text())
         self._calib_out_edit.setText(str(Path(path) / "calibration.yml"))
 
     def set_preprocess(self, settings: PreprocessSettings) -> None:
@@ -890,6 +893,10 @@ class CaptureTab(QWidget):
         out_form.addRow("Output folder:", row_out)
         out_form.addRow("File prefix:", self._prefix_edit)
         ctrl_layout.addWidget(out_group)
+
+        # Movesense sensor: onboard log started together with the recording.
+        self._movesense = MovesensePanel()
+        ctrl_layout.addWidget(self._movesense)
 
         # Camera crop (sensor ROI) + detection masks, edited on a live snapshot.
         frame_group = QGroupBox("Frame setup (camera crop)")
@@ -1585,6 +1592,7 @@ class CaptureTab(QWidget):
         if self._is_recording:
             old.end_recording()
             self._is_recording = False
+            self._movesense.video_stopped()
         old.cancel()
         if not old.wait(5000):  # let FlirCapture.stop() release the cameras
             old.terminate()
@@ -1610,6 +1618,7 @@ class CaptureTab(QWidget):
             if self._is_recording:
                 self._worker.end_recording()
                 self._is_recording = False
+                self._movesense.video_stopped()
             self._worker.cancel()
 
     def _on_record_toggle(self, checked: bool) -> None:
@@ -1625,11 +1634,14 @@ class CaptureTab(QWidget):
             out_r = str(Path(out_folder) / f"{prefix}_right.avi")
             self._worker.begin_recording(out_l, out_r)
             self._is_recording = True
+            # Start the Movesense onboard log with the video (if enabled).
+            self._movesense.start_for_recording(out_folder, prefix)
             self._record_btn.setText("Stop Recording")
             self._rec_status.setText("● REC")
         else:
             self._worker.end_recording()
             self._is_recording = False
+            self._movesense.video_stopped()
             self._record_btn.setText("Start Recording")
             self._rec_status.setText("")
 
@@ -1926,6 +1938,8 @@ class CaptureTab(QWidget):
             self._fps_spin.setValue(self._precalib_fps)
             self._calib_fps_active = False
             self._precalib_fps = None
+        if self._is_recording:
+            self._movesense.video_stopped()
         self._is_recording = False
         self._record_btn.setEnabled(False)
         self._record_btn.setChecked(False)

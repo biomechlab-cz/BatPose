@@ -7,7 +7,9 @@ name = "batpose"
 version = "1.1.0"
 description = "Stereo FLIR Calibration + 3D Human Pose Estimation"
 readme = "README.md"
-requires-python = ">=3.10"
+# <3.13: numpy<2.0 (and mediapipe) have no wheels for newer Pythons, so uv must
+# not pick 3.13+ on a fresh clone.
+requires-python = ">=3.10,<3.13"
 license = { text = "GPL-2.0-only" }
 license-files = ["LICENSE"]
 dependencies = [
@@ -27,6 +29,12 @@ rtmpose = [
     "rtmlib>=0.0.5",
     "onnxruntime>=1.16",
 ]
+# Movesense Flash over BLE (GATT SensorData Protocol).  Decoding downloaded
+# .sbem logs additionally needs Movesense's sbem-tools (not on PyPI, licence
+# unclear, so not listed):  uv pip install "git+https://bitbucket.org/movesense/sbem-tools.git"
+movesense = [
+    "bleak>=1.1",
+]
 dev = [
     "ruff>=0.3",
     "pytest>=7.4",
@@ -37,10 +45,13 @@ dev = [
 
 # ── FLIR camera support ──────────────────────────────────────────────────────
 # The PySpin / spinnaker-python wheel is vendored under external/ because the
-# Teledyne FLIR licence forbids redistribution via PyPI.  It is INTENTIONALLY
-# not listed as a dependency above — `uv sync` would strip it.  Install with:
-#     uv pip install external/spinnaker_python-4.3.0.190-cp310-cp310-win_amd64.whl
-# Re-run that command after any `uv sync` or it will get removed again.
+# Teledyne FLIR licence forbids redistribution via PyPI.  It cannot be listed
+# as a dependency: external/ is git-ignored, so `uv lock` would fail on every
+# clone without the wheel.  Install the wheel matching the venv's Python:
+#     uv pip install external/spinnaker_python-*-cp312-*.whl
+# Plain `uv sync` removes it (exact sync); use `uv sync --inexact` to keep it.
+# `uv run` never removes it.  (The PyPI package named "PySpin" is an unrelated
+# terminal-spinner library — never `pip install PySpin`.)
 # The app degrades gracefully to the video-simulator source when PySpin is absent.
 
 [project.scripts]

@@ -36,6 +36,7 @@ from app.capture.preprocess import PreprocessSettings
 
 from .error_dialog import show_worker_error
 from .pose2d_preview import Pose2DPreview, derive_pose2d_paths
+from .sensor_plots import SensorPlotsWidget
 from .viewer3d import SkeletonViewer3D
 from .workers import Pose2DWorker, Recon3DWorker
 
@@ -218,6 +219,8 @@ class ReconTab(QWidget):
             return
         self._pose3d_path = None
         self._viewer.clear()
+        self._joints3d_view = None
+        self._sensor_plots.clear()
         self._slider.setRange(0, 0)
         self._slider.setValue(0)
         self._frame_label.setText(self._frame_label_text(0, 0))
@@ -437,7 +440,14 @@ class ReconTab(QWidget):
         right_layout.addWidget(self._preview_2d)
 
         self._viewer = SkeletonViewer3D()
-        right_layout.addWidget(self._viewer, 1)
+        # Movesense ECG/HR/IMU plots under the 3D view (hidden without sensor data).
+        self._sensor_plots = SensorPlotsWidget()
+        view_split = QSplitter(Qt.Orientation.Vertical)
+        view_split.addWidget(self._viewer)
+        view_split.addWidget(self._sensor_plots)
+        view_split.setStretchFactor(0, 3)
+        view_split.setStretchFactor(1, 2)
+        right_layout.addWidget(view_split, 1)
 
         # Timeline + playback
         tl_group = QGroupBox("Playback")
@@ -447,6 +457,7 @@ class ReconTab(QWidget):
         self._slider.setRange(0, 0)
         self._slider.valueChanged.connect(self._on_slider_changed)
         tl_layout.addWidget(self._slider)
+        self._sensor_plots.seek_frame.connect(self._slider.setValue)
 
         play_row = QHBoxLayout()
 
@@ -1185,6 +1196,8 @@ class ReconTab(QWidget):
             self._refresh_2d_preview()
 
             self._log_msg(f"Loaded {path} — {T} frames, {joints3d.shape[1]} person(s)")
+            self._joints3d_view = (joints3d, already_world)
+            self.refresh_sensor_data()
             self._log_view_summary(meta)
             # Notify downstream consumers (Analysis tab) that fresh data is
             # available — applies to auto-load on startup, manual file open
@@ -1192,6 +1205,18 @@ class ReconTab(QWidget):
             self.pose3d_ready.emit(path)
         except Exception as e:
             self._log_msg(f"Failed to load {path}: {e}")
+
+    def refresh_sensor_data(self) -> None:
+        """(Re)load the Movesense plots for the current recording (videos + pose)."""
+        left, right = self.video_paths()
+        view = getattr(self, "_joints3d_view", None)
+        T = self._viewer.frame_count
+        msg = self._sensor_plots.set_recording(left, right, T, self._base_fps)
+        if msg:
+            self._log_msg(msg)
+        if view is not None:
+            self._sensor_plots.set_pose(view[0], world=view[1])
+        self._sensor_plots.set_frame(self._slider.value())
 
     def _log_view_summary(self, meta: dict) -> None:
         """Log what reached the 3D view, so an empty view explains itself."""
@@ -1390,6 +1415,7 @@ class ReconTab(QWidget):
             # coalesces to the latest requested frame, so driving it every
             # frame during playback does not stall the 3D view.
             self._preview_2d.show_frame(value)
+            self._sensor_plots.set_frame(value)
         T = self._viewer.frame_count
         self._frame_label.setText(self._frame_label_text(value, T))
 

@@ -128,6 +128,10 @@ class MainWindow(QMainWindow):
         self._recon_tab._play_btn.toggled.connect(self._on_recon_play_toggled)
         self._analysis_tab._play_btn.toggled.connect(self._on_analysis_play_toggled)
         self._capture_tab.recording_saved.connect(self._on_recording_saved)
+        # A Movesense log downloaded in the Capture tab → refresh the 3D view's plots.
+        self._capture_tab._movesense.downloaded.connect(
+            lambda _p: self._recon_tab.refresh_sensor_data()
+        )
 
         # Status bar
         self._status = QStatusBar()

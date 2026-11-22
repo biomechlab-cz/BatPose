@@ -29,6 +29,10 @@ data/Test project/test_fixture/*
 # Vendored third-party wheels (PySpin / spinnaker-python — license forbids redistribution)
 external/
 
+# Movesense reference samples (Movesense SDK evaluation licence — no redistribution).
+# Kept locally for protocol reference only; BatPose has its own GSP client.
+third_party/movesense/
+
 # Pipeline output artifacts (regenerated locally)
 pose3d.npz
 *.avi

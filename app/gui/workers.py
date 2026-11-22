@@ -559,6 +559,12 @@ class CaptureWorker(_BaseWorker):
             )
             ts_fh.write(",".join(TIMESTAMP_COLUMNS) + "\n")
             rec_stats.update(invalid_left=0, invalid_right=0, queue_full=0, clock="none")
+            # Wall-clock anchor: frame times are perf_counter_ns; this pair maps
+            # them to UTC so external sensors (Movesense) can be aligned later.
+            from app.movesense.timesync import clock_pair
+
+            pair = clock_pair()
+            rec_stats.update(rec_start_perf_ns=pair.perf_ns, rec_start_unix_ns=pair.unix_ns)
 
         def _stop_writers() -> None:
             nonlocal q_l, q_r, thread_l, thread_r, ts_fh
@@ -587,6 +593,8 @@ class CaptureWorker(_BaseWorker):
                 "queue_full_slots": rec_stats.get("queue_full", 0),
                 "clock_alignment": rec_stats.get("clock", "none"),
                 "source": type(self._source).__name__,
+                "rec_start_perf_ns": rec_stats.get("rec_start_perf_ns"),
+                "rec_start_unix_ns": rec_stats.get("rec_start_unix_ns"),
                 **(info() if callable(info) else {}),
             }
             try:

@@ -65,4 +65,9 @@ def _isolated_board_settings(tmp_path, monkeypatch):
     from app.calib import intrinsics
 
     monkeypatch.setattr(intrinsics, "default_library_dir", lambda: tmp_path / "intrinsics")
+    import app.gui.movesense_panel as movesense_panel
+
+    monkeypatch.setattr(
+        movesense_panel, "app_settings", lambda: QSettings(ini, QSettings.IniFormat)
+    )
     yield

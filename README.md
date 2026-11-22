@@ -45,7 +45,7 @@ uv pip install -e ".[dev]"      # or:  pip install -e ".[dev]"
 make run-gui                    # or:  python -m app.gui
 ```
 
-> No GPU needed · Python ≥ 3.10 · the first pose run auto-downloads the ~28 MB MediaPipe model to
+> No GPU needed · Python 3.10–3.12 (3.12 recommended; numpy < 2 has no 3.13 wheels) · the first pose run auto-downloads the ~28 MB MediaPipe model to
 > `~/.cache/BatPose/`.
 
 In the GUI, create a project via **File → New Project** — every result file lands in that folder
@@ -94,8 +94,12 @@ Live capture targets Teledyne FLIR **BlackflyS** over USB3 with a 6-pin GPIO har
 The Spinnaker / PySpin wheel can't be redistributed via PyPI, so install it from `external/`:
 
 ```bash
-uv pip install external/spinnaker_python-*.whl   # re-run after any `uv sync`
+uv pip install external/spinnaker_python-*-cp312-*.whl   # wheel matching the venv's Python
+uv sync --inexact                                     # later syncs: --inexact keeps PySpin
 ```
+
+Plain `uv sync` removes packages that aren't in the lockfile, PySpin included; `uv run` never
+does. Don't `pip install PySpin`: that PyPI name is an unrelated spinner library.
 
 No SDK or no cameras? The Live Capture tab falls back to a synthetic stereo simulator for
 preview/recording workflow tests, and the full **offline** pipeline (calibrate → 2D pose →

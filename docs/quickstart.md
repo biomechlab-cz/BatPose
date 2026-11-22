@@ -27,8 +27,10 @@ pip install -e ".[dev]"
 pip install -e ".[rtmpose]"
 # Downloads onnxruntime + rtmlib; models auto-download on first run.
 
-# FLIR cameras (requires Spinnaker SDK from FLIR's website):
-pip install PySpin  # install the PySpin wheel matching your Python version
+# FLIR cameras: install the spinnaker-python wheel (from FLIR's website, kept in
+# external/) matching your Python version. NOT `pip install PySpin` (unrelated package).
+uv pip install external/spinnaker_python-*-cp312-*.whl
+# Later: `uv sync --inexact` keeps it (plain `uv sync` removes it).
 ```
 
 ---
