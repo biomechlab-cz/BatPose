@@ -222,10 +222,33 @@ class CharucoDetector(BoardDetector):
         except AttributeError:
             pass  # OpenCV < 4.8 — fall back to default (2)
         self._detector = cv2.aruco.CharucoDetector(self._board, charuco_params, params)
+        #: kept for MultiBoardDetector (one marker pass shared by several boards)
+        self.aruco_params = params
+        self.aruco_dictionary = aruco_dict
+
+    @property
+    def n_markers(self) -> int:
+        """Number of ArUco markers on the board (their ids are 0..n-1)."""
+        return len(self._board.getIds())
 
     def detect(self, gray: np.ndarray) -> DetectionResult | None:
         charuco_corners, charuco_ids, _marker_corners, marker_ids = self._detector.detectBoard(gray)
+        return self._result(charuco_corners, charuco_ids, marker_ids)
 
+    def detect_from_markers(
+        self, gray: np.ndarray, marker_corners, marker_ids
+    ) -> DetectionResult | None:
+        """Like :meth:`detect`, but from already detected markers (only these are used)."""
+        if marker_ids is None or len(marker_ids) == 0:
+            return None
+        corners = tuple(np.asarray(c, np.float32).reshape(1, 4, 2) for c in marker_corners)
+        ids = np.asarray(marker_ids, np.int32).reshape(-1, 1)
+        charuco_corners, charuco_ids, _mc, mids = self._detector.detectBoard(
+            gray, None, None, corners, ids
+        )
+        return self._result(charuco_corners, charuco_ids, mids if mids is not None else ids)
+
+    def _result(self, charuco_corners, charuco_ids, marker_ids) -> DetectionResult | None:
         n_markers = int(len(marker_ids)) if marker_ids is not None else 0
 
         # A single-marker "detection" in the background is almost always a false

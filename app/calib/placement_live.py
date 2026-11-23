@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from .board import make_detector
+from .multi_board import MultiBoardDetector, OneBoard
 from .placement import (
     BoardPose,
     PlacementDelta,
@@ -23,8 +24,10 @@ from .placement import (
     anchor_reference,
     average_poses,
     blend_T,
+    board_conflict,
     board_outline,
     board_pose,
+    board_readouts,
     camera_readouts,
     delta_from_T,
     inv_T,
@@ -58,6 +61,9 @@ class SideState:
     ref: BoardPose | None = None
     delta: PlacementDelta | None = None
     readouts: dict | None = None
+    #: readouts relative to each board as seen now (None when not detected)
+    ro_origin: dict | None = None
+    ro_ref: dict | None = None
     #: (pixels [N,2], segments, colour, dashed)
     lines: list = field(default_factory=list)
 
@@ -92,6 +98,17 @@ class PlacementTracker:
         self.fisheye = calib.get("lens_model", "standard") == "fisheye"
         self.origin_cfg = dict(origin_cfg)
         self.ref_cfg = dict(ref_cfg) if ref_cfg else None
+        self.conflict = board_conflict(self.origin_cfg, self.ref_cfg)
+        if self.conflict == "identical":
+            raise ValueError(
+                "both boards have the same dictionary and squares: they cannot be told apart"
+            )
+        # Same dictionary: one marker pass, split between the boards by layout.
+        self._multi = (
+            MultiBoardDetector([self.origin_cfg, self.ref_cfg])
+            if self.conflict == "same_dictionary"
+            else None
+        )
         self._origin_det = make_detector(self.origin_cfg)
         self._ref_det = make_detector(self.ref_cfg) if self.ref_cfg else None
         self.alpha = alpha
@@ -150,6 +167,11 @@ class PlacementTracker:
     def capturing(self) -> bool:
         return self._capture_need > 0
 
+    def origin_detector(self):
+        """A BoardDetector for the origin board alone (ignores the reference board's
+        markers when both share a dictionary)."""
+        return OneBoard(self._multi, 0) if self._multi is not None else self._origin_det
+
     def current(self, side: str) -> np.ndarray | None:
         return self._smoothed[side]
 
@@ -157,6 +179,9 @@ class PlacementTracker:
 
     def _detect(self, bgr: np.ndarray):
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        if self._multi is not None:
+            o, r = self._multi.detect(gray)
+            return o, r
         o = self._origin_det.detect(gray)
         r = self._ref_det.detect(gray) if self._ref_det is not None else None
         return o, r
@@ -191,6 +216,10 @@ class PlacementTracker:
             det_o, det_r = dets[side]
             st.origin = self._pose(side, "origin", det_o)
             st.ref = self._pose(side, "ref", det_r) if self.ref_cfg else None
+            if st.origin is not None:
+                st.ro_origin = board_readouts(st.origin.T_cam_board, self.origin_cfg)
+            if st.ref is not None:
+                st.ro_ref = board_readouts(st.ref.T_cam_board, self.ref_cfg)
             raw, source = None, ""
             if st.origin is not None:
                 T_wb = T_world_board_from_view(st.origin.T_cam_board, self.origin_cfg)

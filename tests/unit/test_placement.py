@@ -194,11 +194,20 @@ def test_project_outline_and_world_outline():
     assert pts2[:4, 0].max() == pytest.approx(7 * 0.08 / 2)
 
 
-def test_same_marker_ids():
-    assert pl.same_marker_ids(CHARUCO, dict(CHARUCO))
-    assert not pl.same_marker_ids(CHARUCO, dict(CHARUCO, dictionary="DICT_5X5_100"))
-    assert not pl.same_marker_ids(CHARUCO, CHESS)
-    assert not pl.same_marker_ids(CHARUCO, None)
+def test_board_conflict():
+    assert pl.board_conflict(CHARUCO, dict(CHARUCO)) == "identical"
+    assert pl.board_conflict(CHARUCO, dict(CHARUCO, squares_x=5, squares_y=4)) == "same_dictionary"
+    assert pl.board_conflict(CHARUCO, dict(CHARUCO, dictionary="DICT_5X5_100")) == ""
+    assert pl.board_conflict(CHARUCO, CHESS) == ""
+    assert pl.board_conflict(CHARUCO, None) == ""
+
+
+def test_board_readouts_match_world_for_floor_board():
+    T_cam_board = pl.inv_T(T_W_CAM)
+    r = pl.board_readouts(T_cam_board, CHARUCO)
+    w = pl.camera_readouts(T_W_CAM)
+    for key in ("height_m", "tilt_deg", "distance_m", "azimuth_deg", "aim_off_deg"):
+        assert r[key] == pytest.approx(w[key], abs=1e-6), key
 
 
 def test_placement_file_round_trip(tmp_path):

@@ -1633,6 +1633,7 @@ class CaptureTab(QWidget):
         self._placement_panel.board_provider = lambda: (
             self._origin_board_cfg() or self._live_board_cfg()
         )
+        self._placement_panel.world_frame_saved.connect(self._on_placement_world_frame)
         self._add_bottom_panel(self._placement_panel)
 
     # ------------------------------------------------------------------
@@ -3720,10 +3721,22 @@ class CaptureTab(QWidget):
         if board_cfg:
             wf = {**wf, "board_cfg": board_cfg}
         update_world_frame(self._calib_saved_path, wf)
-
-        # Draw the axis triad on both previews (X red, Y green, Z blue); the
-        # cached pixels keep it on every subsequent live frame.
         calib = (self._coordsys_ctx or {}).get("calib") or {}
+        self._show_world_axes(wf, calib)
+
+        self._calib_status_label.setText(
+            f"<b>✓ Coordinate system set</b> — origin at board centre; "
+            f"X = {wf['board_long_m'] * 100:.0f} cm (long side), "
+            f"Y = {wf['board_short_m'] * 100:.0f} cm (short side), Z up.<br>"
+            f"<span style='color:#888'>{res.get('detail', '')}. Saved to "
+            f"{_Path(self._calib_saved_path).name}.</span>"
+        )
+
+        self._apply_new_world_frame(self._calib_saved_path, wf)
+
+    def _show_world_axes(self, wf: dict, calib: dict) -> None:
+        """Draw the axis triad on both previews (X red, Y green, Z blue); the
+        cached pixels keep it on every subsequent live frame."""
         try:
             if self._last_frame is not None:
                 self._draw_world_axes(
@@ -3734,13 +3747,9 @@ class CaptureTab(QWidget):
         except Exception:
             pass  # visualization is best-effort; the frame is already saved
 
-        self._calib_status_label.setText(
-            f"<b>✓ Coordinate system set</b> — origin at board centre; "
-            f"X = {wf['board_long_m'] * 100:.0f} cm (long side), "
-            f"Y = {wf['board_short_m'] * 100:.0f} cm (short side), Z up.<br>"
-            f"<span style='color:#888'>{res.get('detail', '')}. Saved to "
-            f"{_Path(self._calib_saved_path).name}.</span>"
-        )
+    def _apply_new_world_frame(self, path: str, wf: dict) -> None:
+        """A world frame was saved to *path*: update live pose and the other tabs."""
+        from pathlib import Path as _Path
 
         # If Live Pose is currently tracking off this same calibration file, pick
         # the new frame up immediately: the very next pose frame is re-expressed
@@ -3749,8 +3758,7 @@ class CaptureTab(QWidget):
         if self._pose_active and self._pose_calib is not None:
             try:
                 same = (
-                    _Path(self._pose_calib_edit.text().strip()).resolve()
-                    == _Path(self._calib_saved_path).resolve()
+                    _Path(self._pose_calib_edit.text().strip()).resolve() == _Path(path).resolve()
                 )
             except Exception:
                 same = False
@@ -3760,7 +3768,13 @@ class CaptureTab(QWidget):
                 self._preview_3d.setup_live_view(world_frame=True)
 
         # Re-emit so the Reconstruction tab reloads the (now world-aware) calib.
-        self.calibration_saved.emit(self._calib_saved_path)
+        self.calibration_saved.emit(path)
+
+    def _on_placement_world_frame(self, path: str, wf: dict) -> None:
+        """The placement panel's "Set origin here" saved a world frame to *path*."""
+        calib = getattr(self._placement_panel, "_calib", None) or {}
+        self._show_world_axes(wf, calib)
+        self._apply_new_world_frame(path, wf)
 
     @staticmethod
     def _project_world_axes(world_frame: dict, calib: dict) -> tuple[np.ndarray, np.ndarray]:

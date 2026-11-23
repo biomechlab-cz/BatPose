@@ -248,3 +248,62 @@ def test_placement_without_calibration_explains(capture):
     assert "calibration" in panel._status.text().lower()
     frame = np.zeros((100, 100, 3), np.uint8)
     assert panel.on_frame(frame, frame, _SyncPool())[0] is frame
+
+
+def test_same_dictionary_reference_board_is_used(placement):
+    from tests.unit import test_placement_live as t
+
+    panel = placement._placement_panel
+    panel._ref_board.set_board_cfg(t.REF_SAME)
+    panel._ref_check.setChecked(True)
+    assert panel.tracker is not None and panel.tracker.ref_cfg is not None
+    assert panel.tracker.conflict == "same_dictionary"
+    assert "layout" in panel._status.text()
+    panel._ref_board.set_board_cfg(dict(t.ORIGIN, square_size=0.05, marker_size=0.04))
+    assert panel.tracker.ref_cfg is None and "cannot tell" in panel._status.text()
+
+
+def test_readout_tables_fill_per_visible_board(placement):
+    from tests.unit import test_placement_live as t
+
+    panel = placement._placement_panel
+    panel._ref_board.set_board_cfg(t.REF_SAME)
+    panel._ref_check.setChecked(True)
+    pool = _SyncPool()
+    origin_only = [(t.ORIGIN, t.ORIGIN_W)]
+    fl, fr = t._view(t.CAM_L, origin_only), t._view(t.CAM_R, origin_only)
+    for _ in range(2):
+        panel._last_submit = 0.0
+        panel.on_frame(fl, fr, pool)
+    org, ref = panel._ro_tables["origin"], panel._ro_tables["ref"]
+    assert float(org.item(0, 2).text()) == pytest.approx(1.6, abs=0.02)  # distance
+    assert float(org.item(0, 1).text()) == pytest.approx(40, abs=0.5)  # elevation
+    assert ref.item(0, 2).text() == "—" and ref.item(1, 2).text() == "—"
+    assert not panel._ro_boxes["ref"].isHidden()
+
+
+def test_set_origin_here_saves_world_frame(placement, monkeypatch):
+    from tests.unit import test_placement_live as t
+
+    cap = placement
+    panel = cap._placement_panel
+    saved, emitted = [], []
+    monkeypatch.setattr(
+        "app.calib.stereo.update_world_frame", lambda path, wf: saved.append((path, wf))
+    )
+    cap.calibration_saved.connect(emitted.append)
+    panel._confirm_set_origin = lambda: True
+    panel._on_set_origin()
+    assert not panel._set_origin_btn.isEnabled()
+    pool = _SyncPool()
+    boards = [(t.ORIGIN, t.ORIGIN_W)]
+    fl, fr = t._view(t.CAM_L, boards), t._view(t.CAM_R, boards)
+    for _ in range(panel.COORDSYS_FRAMES + 1):
+        panel.on_frame(fl, fr, pool)
+    assert saved, panel._status.text()
+    path, wf = saved[0]
+    assert path == panel._calib_path and wf["board_cfg"]["squares_x"] == 7
+    T_w_c1 = pl.make_T(np.array(wf["R"]), np.array(wf["t"]))
+    assert np.linalg.norm(T_w_c1[:3, 3] - t.CAM_L[:3, 3]) < 0.01  # origin = board centre
+    assert emitted == [path] and panel._set_origin_btn.isEnabled()
+    assert "Origin set" in panel._status.text()

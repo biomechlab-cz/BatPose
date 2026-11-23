@@ -125,13 +125,23 @@ def board_outline(board_cfg: dict, n_grid: int = 4) -> tuple[np.ndarray, list[tu
     return arr, segs
 
 
-def same_marker_ids(cfg_a: dict | None, cfg_b: dict | None) -> bool:
-    """True when two ChArUco boards would be confused (same ArUco dictionary)."""
+def board_conflict(cfg_a: dict | None, cfg_b: dict | None) -> str:
+    """How two boards interact in one image.
+
+    ``""``: independent (different dictionaries, or not both ChArUco);
+    ``"same_dictionary"``: same marker ids, told apart by their layout
+    (:class:`app.calib.multi_board.MultiBoardDetector`);
+    ``"identical"``: same dictionary and squares — cannot be told apart.
+    """
+    from .multi_board import identical_layout
+
     if not cfg_a or not cfg_b:
-        return False
+        return ""
     if cfg_a.get("type", "charuco") != "charuco" or cfg_b.get("type", "charuco") != "charuco":
-        return False
-    return cfg_a.get("dictionary", "DICT_4X4_50") == cfg_b.get("dictionary", "DICT_4X4_50")
+        return ""
+    if cfg_a.get("dictionary", "DICT_4X4_50") != cfg_b.get("dictionary", "DICT_4X4_50"):
+        return ""
+    return "identical" if identical_layout(cfg_a, cfg_b) else "same_dictionary"
 
 
 @dataclass
@@ -303,6 +313,14 @@ def look_at_params(T_world_cam: np.ndarray, aim_height_m: float = 0.0) -> dict[s
     }
 
 
+def board_readouts(T_cam_board: np.ndarray, board_cfg: dict) -> dict[str, float]:
+    """The camera's :func:`camera_readouts` in a board's own frame (centre origin,
+    X along the long side, Z toward the camera): for a floor board these are the
+    world readouts; for a standing board, the same quantities about its plane."""
+    T_frame_board = T_world_board_from_view(T_cam_board, board_cfg)
+    return camera_readouts(T_frame_board @ inv_T(T_cam_board))
+
+
 # ── comparison ──────────────────────────────────────────────────────────────
 
 
@@ -393,7 +411,9 @@ def camera_readouts(T_world_cam: np.ndarray) -> dict[str, float]:
         "roll_deg": math.degrees(math.atan2(x[2], -y[2])),
         "azimuth_deg": math.degrees(math.atan2(p[1], p[0])),
         "distance_m": dist,
-        "aim_off_deg": math.degrees(math.acos(max(-1.0, min(1.0, float(z @ to_origin))))),
+        "aim_off_deg": math.degrees(
+            math.atan2(float(np.linalg.norm(np.cross(z, to_origin))), float(z @ to_origin))
+        ),
     }
 
 

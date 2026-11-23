@@ -11,12 +11,14 @@ The maths lives in :mod:`app.calib.placement` / :mod:`app.calib.placement_live`.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from concurrent.futures import Executor
 from pathlib import Path
 
 import numpy as np
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -26,9 +28,13 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -58,21 +64,74 @@ def _board_text(cfg: dict | None) -> str:
     return f"{kind} {sx}×{sy} squares, {ss * 1000:.0f} mm{extra}"
 
 
-def readout_text(r: dict | None, source: str = "") -> str:
+#: (column title, tooltip) of the readout tables
+READOUT_COLUMNS = [
+    (
+        "Azimuth °",
+        "Direction of the camera around the board's normal, seen from the board\n"
+        "centre (0° = along the board's long side).",
+    ),
+    ("Elevation °", "Angle of the camera above the board plane, seen from the board centre."),
+    ("Distance m", "Camera to board centre."),
+    ("Height m", "Camera's distance from the board plane (height above a floor board)."),
+    (
+        "Tilt °",
+        "How far the view direction points into the board plane (down, for a\nfloor board).",
+    ),
+    (
+        "Roll °",
+        "Rotation about the view direction relative to the board plane (0 = image\n"
+        "x axis parallel to the board).",
+    ),
+    (
+        "Aim off °",
+        "Angle between the view direction and the direction to the board centre\n"
+        "(0 = board centre in the middle of the image).",
+    ),
+]
+
+
+def readout_cells(r: dict | None) -> list[str]:
+    """Cell texts of one table row ("—" when the board is not detected)."""
     if not r:
-        return "—"
-    src = f" (via {source} board)" if source else ""
-    return (
-        f"height {r['height_m']:.2f} m · tilt {r['tilt_deg']:.1f}° down · roll "
-        f"{r['roll_deg']:.1f}° · {r['distance_m']:.2f} m from the origin at "
-        f"{r['azimuth_deg']:.0f}° · aim off {r['aim_off_deg']:.1f}°{src}"
-    )
+        return ["—"] * len(READOUT_COLUMNS)
+    d = r["distance_m"]
+    el = math.degrees(math.asin(max(-1.0, min(1.0, r["height_m"] / d)))) if d > 0 else 0.0
+    return [
+        f"{r['azimuth_deg']:.1f}",
+        f"{el:.1f}",
+        f"{d:.3f}",
+        f"{r['height_m']:.3f}",
+        f"{r['tilt_deg']:.1f}",
+        f"{r['roll_deg']:.1f}",
+        f"{r['aim_off_deg']:.1f}",
+    ]
+
+
+def _readout_table() -> QTableWidget:
+    t = QTableWidget(2, len(READOUT_COLUMNS))
+    t.setVerticalHeaderLabels(["Left", "Right"])
+    for c, (title, tip) in enumerate(READOUT_COLUMNS):
+        item = QTableWidgetItem(title)
+        item.setToolTip(tip)
+        t.setHorizontalHeaderItem(c, item)
+        for r in range(2):
+            t.setItem(r, c, QTableWidgetItem("—"))
+    t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    t.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    h = t.horizontalHeader().sizeHint().height() + 2 * t.verticalHeader().defaultSectionSize()
+    t.setFixedHeight(h + 6)
+    return t
 
 
 class PlacementPanel(QGroupBox):
     """Bottom panel of the Capture tab in camera-placement mode."""
 
     MIN_INTERVAL_S = 0.2
+    COORDSYS_FRAMES = 12
+    #: (calibration path, world frame dict) after "Set origin here" saved it
+    world_frame_saved = Signal(str, object)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__("📐  Camera placement", parent)
@@ -91,6 +150,8 @@ class PlacementPanel(QGroupBox):
         self._last = None  # last PlacementFrame
         self._executor: Executor | None = None
         self._target_note = ""
+        self._origin_pairs: list | None = None  # frames collected for "Set origin here"
+        self._origin_future = None
         self._setup_ui()
 
     # ── UI ─────────────────────────────────────────────────────────────────
@@ -175,9 +236,10 @@ class PlacementPanel(QGroupBox):
         self._aim_spin.setToolTip("Height above the origin the cameras aim at (e.g. hip height)")
         self._aim_spin.valueChanged.connect(self._on_look_changed)
         grid.addWidget(self._aim_spin, 3, 2)
-        self._use_current_btn = QPushButton("Use current")
+        self._use_current_btn = QPushButton("Fill from cameras")
         self._use_current_btn.setToolTip(
-            "Fill azimuth / tilt / distance from where the cameras are now"
+            "Set each camera's azimuth / tilt / distance to where it is now (seen from\n"
+            "the origin), so you can save this as the target or adjust it (e.g. tilt +5°)."
         )
         self._use_current_btn.clicked.connect(self._on_use_current)
         grid.addWidget(self._use_current_btn, 3, 3)
@@ -242,22 +304,30 @@ class PlacementPanel(QGroupBox):
         guide = QGroupBox("Guidance")
         gv = QVBoxLayout(guide)
         self._side_labels: dict[str, QLabel] = {}
-        self._readout_labels: dict[str, QLabel] = {}
         for side in ("left", "right"):
             lab = QLabel(f"{side.capitalize()}: —")
             lab.setWordWrap(True)
             lab.setStyleSheet(_LABEL_QSS + "color:#aaa;")
             gv.addWidget(lab)
-            ro = QLabel("—")
-            ro.setWordWrap(True)
-            ro.setStyleSheet("color:#888; font-size: 11px;")
-            gv.addWidget(ro)
             self._side_labels[side] = lab
-            self._readout_labels[side] = ro
         self._stereo_label = QLabel("Right vs left: —")
         self._stereo_label.setWordWrap(True)
         self._stereo_label.setStyleSheet(_LABEL_QSS + "color:#aaa;")
         gv.addWidget(self._stereo_label)
+        self._ro_tables: dict[str, QTableWidget] = {}
+        self._ro_boxes: dict[str, QGroupBox] = {}
+        for key, title in (
+            ("origin", "Relative to the origin board (as seen now)"),
+            ("ref", "Relative to the reference board (as seen now)"),
+        ):
+            box = QGroupBox(title)
+            bv = QVBoxLayout(box)
+            bv.setContentsMargins(4, 4, 4, 4)
+            table = _readout_table()
+            bv.addWidget(table)
+            gv.addWidget(box)
+            self._ro_tables[key] = table
+            self._ro_boxes[key] = box
         self._status = QLabel("")
         self._status.setWordWrap(True)
         self._status.setStyleSheet("color:#e67e22;")
@@ -270,6 +340,14 @@ class PlacementPanel(QGroupBox):
         )
         self._save_btn.clicked.connect(self._on_save)
         row.addWidget(self._save_btn)
+        self._set_origin_btn = QPushButton("Set origin here (save to calibration)")
+        self._set_origin_btn.setToolTip(
+            "The origin board, where it lies now, becomes the world origin in the\n"
+            "calibration file (like Calibration Mode → Set coordinate system).\n"
+            "The 3D reconstruction and the guide's targets use it."
+        )
+        self._set_origin_btn.clicked.connect(self._on_set_origin)
+        row.addWidget(self._set_origin_btn)
         row.addStretch()
         gv.addLayout(row)
         gv.addStretch()
@@ -280,6 +358,7 @@ class PlacementPanel(QGroupBox):
         self._target_combo.currentIndexChanged.connect(self._on_target_kind)
         self._update_target_widgets()
         self._ref_board.setVisible(self._ref_check.isChecked())
+        self._ro_boxes["ref"].setVisible(self._ref_check.isChecked())
         self._update_anchor_widgets()
 
     # ── settings / widgets ─────────────────────────────────────────────────
@@ -344,6 +423,9 @@ class PlacementPanel(QGroupBox):
         self._tracker = None
         self._future = None
         self._last = None
+        self._origin_pairs = None
+        self._origin_future = None
+        self._set_origin_btn.setEnabled(True)
 
     def reload(self) -> str:
         """(Re)build the tracker from the calibration, boards and target."""
@@ -371,12 +453,18 @@ class PlacementPanel(QGroupBox):
             return self._fail("No origin board: set the board in Calibration Mode.")
         ref = self._ref_board.board_cfg() if self._ref_check.isChecked() else None
         warn = ""
-        if ref is not None and pl.same_marker_ids(origin, ref):
+        conflict = pl.board_conflict(origin, ref)
+        if conflict == "identical":
             warn = (
-                "The reference board uses the same ArUco dictionary as the origin board — "
-                "their markers would be confused. Use another dictionary (e.g. DICT_5X5_100)."
+                "Both boards have the same dictionary and squares: the guide cannot tell "
+                "them apart. Use boards with different square counts or dictionaries."
             )
             ref = None
+        elif conflict == "same_dictionary":
+            warn = (
+                "Same dictionary: the boards are told apart by their layout (square "
+                "counts) — keep them from touching in the image."
+            )
         try:
             self._tracker = PlacementTracker(calib, origin, ref, executor=self._executor)
         except Exception as exc:
@@ -514,6 +602,7 @@ class PlacementPanel(QGroupBox):
 
     def _on_ref_toggled(self, on: bool) -> None:
         self._ref_board.setVisible(on)
+        self._ro_boxes["ref"].setVisible(on)
         self._save_settings()
         if self._tracker is not None:
             self.reload()
@@ -579,6 +668,88 @@ class PlacementPanel(QGroupBox):
             msg += f" (the {missing[0]} camera was not located — it has no target)"
         self._status.setText(msg)
 
+    # ── set origin (world frame → calibration.yml) ─────────────────────────
+
+    def _confirm_set_origin(self) -> bool:
+        note = ""
+        if self._target_combo.currentIndex() == TARGET_CALIB:
+            note = (
+                "<br><br>The target is this calibration's placement, so it becomes where "
+                "the cameras are now."
+            )
+        ans = QMessageBox.question(
+            self,
+            "Set origin here?",
+            "Make the origin board, where it lies now, the world origin of "
+            f"<b>{Path(self._calib_path).name}</b>?{note}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
+    def _on_set_origin(self) -> None:
+        if self._tracker is None or self._origin_pairs is not None:
+            return
+        if not self._confirm_set_origin():
+            return
+        self._origin_pairs = []
+        self._set_origin_btn.setEnabled(False)
+        self._status.setText(f"Analysing the origin board over {self.COORDSYS_FRAMES} frames…")
+
+    def _origin_step(self, frame_l, frame_r, pool) -> None:
+        """Collect frames for a pending "Set origin here", run the job, apply it."""
+        if self._origin_future is not None and self._origin_future.done():
+            fut, self._origin_future = self._origin_future, None
+            try:
+                res = fut.result()
+            except Exception as exc:
+                res = {"wf": None, "error": str(exc)}
+            self._finish_set_origin(res)
+        if self._origin_pairs is None or pool is None:
+            return
+        self._origin_pairs.append((frame_l.copy(), frame_r.copy()))
+        if len(self._origin_pairs) < self.COORDSYS_FRAMES:
+            return
+        from app.calib.coordinate_system import board_squares, estimate_world_frame
+
+        pairs, self._origin_pairs = self._origin_pairs, None
+        sx, sy, ss = board_squares(self._origin_cfg)
+        try:
+            self._origin_future = pool.submit(
+                estimate_world_frame,
+                self._tracker.origin_detector(),
+                pairs,
+                self._calib,
+                sx,
+                sy,
+                ss,
+                self._tracker.fisheye,
+            )
+        except RuntimeError:
+            self._finish_set_origin({"wf": None, "error": "detection pool is closed"})
+
+    def _finish_set_origin(self, res: dict) -> None:
+        from app.calib.stereo import update_world_frame
+
+        self._set_origin_btn.setEnabled(True)
+        wf = res.get("wf")
+        if wf is None:
+            self._status.setText(
+                f"Could not set the origin: {res['error']}"
+                if res.get("error")
+                else "Could not set the origin: the origin board was not detected. Keep the "
+                "whole board in view of at least one camera."
+            )
+            return
+        wf = {**wf, "board_cfg": dict(self._origin_cfg)}
+        path = self._calib_path
+        update_world_frame(path, wf)
+        self.reload()
+        self._status.setText(
+            f"✓ Origin set at the board centre ({res.get('detail', '')}); saved to "
+            f"{Path(path).name}."
+        )
+        self.world_frame_saved.emit(path, wf)
+
     # ── per frame ──────────────────────────────────────────────────────────
 
     def on_frame(self, frame_l: np.ndarray, frame_r: np.ndarray, pool) -> tuple:
@@ -588,6 +759,7 @@ class PlacementPanel(QGroupBox):
         tr = self._tracker
         if tr is None:
             return frame_l, frame_r
+        self._origin_step(frame_l, frame_r, pool)
         if self._future is not None and self._future.done():
             try:
                 self._last = self._future.result()
@@ -644,7 +816,11 @@ class PlacementPanel(QGroupBox):
                 lab.setText(f"{name}: {st.delta.guidance(tol_m, tol_deg)}")
                 color = "#e67e22"
             lab.setStyleSheet(_LABEL_QSS + f"color:{color};")
-            self._readout_labels[side].setText(readout_text(st.readouts, st.source))
+            row = 0 if side == "left" else 1
+            for key, ro in (("origin", st.ro_origin), ("ref", st.ro_ref)):
+                table = self._ro_tables[key]
+                for c, text in enumerate(readout_cells(ro)):
+                    table.item(row, c).setText(text)
         if fr.stereo is None:
             self._stereo_label.setText("Right vs left: — (both cameras must see the same board)")
             self._stereo_label.setStyleSheet(_LABEL_QSS + "color:#aaa;")

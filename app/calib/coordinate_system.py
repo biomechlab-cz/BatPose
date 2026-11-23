@@ -695,7 +695,7 @@ def estimate_world_frame(
     # on symmetric boards), which would pair the wrong corners — use strategy 2.
     from .board import CharucoDetector
 
-    if isinstance(detector, CharucoDetector):
+    if isinstance(detector, CharucoDetector) or getattr(detector, "is_charuco", False):
         try:
             det_l, det_r = _detect_board_pair(detector, pairs[0][0], pairs[0][1])
             if _ok(det_l) and _ok(det_r):
