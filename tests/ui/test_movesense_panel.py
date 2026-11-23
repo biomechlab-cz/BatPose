@@ -469,3 +469,77 @@ def test_video_starts_immediately_without_wait(qtbot, tmp_path):
     tab._worker.begin_recording.assert_called_once()  # regardless of the sensor
     assert tab._is_recording
     panel.shutdown()
+
+
+# ── live sensor data in the Live Pose panel ─────────────────────────────────
+
+
+def _capture_live(qtbot, tmp_path):
+    tab = CaptureTab()
+    qtbot.addWidget(tab)
+    panel = MovesensePanel(runner=SyncRunner(), connect=_connect)
+    panel.folder_provider = lambda: str(tmp_path)
+    tab._movesense = panel
+    tab._wire_movesense_live(panel)
+    return tab, panel
+
+
+def test_live_pose_stream_needs_a_serial(qtbot, tmp_path):
+    tab, panel = _capture_live(qtbot, tmp_path)
+    panel._serial_edit.setText("")
+    assert not tab._pose_sensor_btn.isEnabled()
+    assert "serial" in tab._pose_sensor_msg.text()
+    panel._serial_edit.setText("SIM42")
+    assert tab._pose_sensor_btn.isEnabled()
+    panel.shutdown()
+
+
+def test_live_pose_streams_sensor_inline(qtbot, tmp_path):
+    tab, panel = _capture_live(qtbot, tmp_path)
+    panel._serial_edit.setText("SIM42")
+    assert panel.mode() == "onboard"  # works whatever the Onboard / Stream choice
+    tab._pose_panel.setVisible(True)
+    tab._pose_sensor_btn.click()
+    s = panel.session
+    assert s.record.mode == "stream" and s.record.sensor_only and s.state == State.LOGGING
+    assert panel.mode() == "onboard"  # the user's choice is not changed
+    assert tab._pose_sensor_view.recorder is panel.live_recorder is not None
+    assert panel._live_window is None  # shown inline, no chart window
+    assert "Stop" in tab._pose_sensor_btn.text()
+    _pump_ble(panel, 0.4)
+    tab._pose_sensor_view.refresh()
+    assert any(len(x) for x, _y in tab._pose_sensor_view.curve_data("acc"))
+    tab._pose_sensor_btn.click()
+    assert s.state == State.DOWNLOADED
+    assert tab._pose_sensor_view.recorder is None
+    assert (tmp_path / f"{s.record.prefix}_movesense.npz").exists()
+    assert "Stream" in tab._pose_sensor_btn.text()
+    panel.shutdown()
+
+
+def test_live_check_stream_gives_way_to_recording(qtbot, tmp_path):
+    tab, panel = _capture_live(qtbot, tmp_path)
+    panel._serial_edit.setText("SIM42")
+    tab._pose_panel.setVisible(True)
+    tab._pose_sensor_btn.click()
+    check = panel.session
+    _pump_ble(panel, 0.3)
+    panel.start_for_recording(str(tmp_path), "take3")
+    assert check.state == State.DOWNLOADED  # the check stream was saved
+    rec = panel.session
+    assert rec is not check and rec.record.prefix == "take3" and rec.state == State.LOGGING
+    assert rec.record.mode == "onboard"  # the recording uses the user's choice
+    assert not tab._pose_sensor_btn.isEnabled()  # sensor busy with the onboard log
+    panel.video_stopped()
+    panel._on_stop()
+    panel.shutdown()
+
+
+def test_stream_opens_window_when_pose_panel_hidden(qtbot, tmp_path):
+    tab, panel = _capture_live(qtbot, tmp_path)
+    panel._serial_edit.setText("SIM42")
+    tab._pose_panel.setVisible(False)
+    panel.start_live_stream()
+    assert panel._live_window is not None
+    panel.stop_live_stream()
+    panel.shutdown()

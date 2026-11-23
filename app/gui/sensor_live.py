@@ -41,7 +41,14 @@ class SensorLiveView(QWidget):
     #: compact view: the user asked for the chart window
     open_requested = Signal()
 
-    def __init__(self, compact: bool = False, parent=None):
+    def __init__(
+        self,
+        compact: bool = False,
+        parent=None,
+        plots: tuple[str, ...] | None = None,
+        min_height: int | None = None,
+    ):
+        """*plots* picks a subset of the full view's plots (e.g. ``("acc", "hr")``)."""
         super().__init__(parent)
         self._rec: StreamRecorder | None = None
         self._compact = compact
@@ -70,12 +77,17 @@ class SensorLiveView(QWidget):
 
         self._glw = pg.GraphicsLayoutWidget()
         self._glw.setBackground("#1e1e1e")
-        self._glw.setMinimumHeight(60 if compact else 320)
+        self._glw.setMinimumHeight(min_height or (60 if compact else 320))
         if compact:
             self._glw.setMaximumHeight(70)
         v.addWidget(self._glw, 1)
 
-        plots = _COMPACT if compact else _FULL
+        if compact:
+            plots = _COMPACT
+        elif plots:
+            plots = tuple(p for p in _FULL if p[0] in plots)
+        else:
+            plots = _FULL
         self._plots: dict[str, pg.PlotItem] = {}
         self._curves: dict[str, list[pg.PlotDataItem]] = {}
         for row, (key, label) in enumerate(plots):

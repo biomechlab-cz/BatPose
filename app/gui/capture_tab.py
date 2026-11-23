@@ -1452,6 +1452,31 @@ class CaptureTab(QWidget):
         # (3D viewer lives in the Live Preview row, not in this bottom panel —
         # see self._preview_3d.  Showing it twice would be wasteful.)
 
+        # Column 3 — Movesense live data (sanity check next to the live pose).
+        ms_col = QGroupBox("Movesense live")
+        ms_v = QVBoxLayout(ms_col)
+        ms_row = QHBoxLayout()
+        self._pose_sensor_btn = QPushButton("▶  Stream sensor")
+        self._pose_sensor_btn.setToolTip(
+            "Stream the Movesense sensor live (whatever the Onboard / Stream choice)\n"
+            "to check it next to the live pose.  It is saved as a sensor-only\n"
+            "recording (ms_<date>_<time>) when stopped; starting a video recording\n"
+            "saves it and starts the recording's own sensor session."
+        )
+        self._pose_sensor_btn.clicked.connect(self._on_pose_sensor_clicked)
+        ms_row.addWidget(self._pose_sensor_btn)
+        self._pose_sensor_msg = QLabel("")
+        self._pose_sensor_msg.setWordWrap(True)
+        self._pose_sensor_msg.setStyleSheet("color:#888; font-size: 11px;")
+        ms_row.addWidget(self._pose_sensor_msg, 1)
+        ms_v.addLayout(ms_row)
+        from app.gui.sensor_live import SensorLiveView
+
+        self._pose_sensor_view = SensorLiveView(plots=("ecg", "acc", "hr"), min_height=180)
+        ms_v.addWidget(self._pose_sensor_view, 1)
+        cols.addWidget(ms_col, 2)
+        self._wire_movesense_live(self._movesense)
+
         panel_v.addLayout(cols)
         self._vsplit.addWidget(self._pose_panel)
         self._vsplit.setStretchFactor(0, 1)
@@ -2275,6 +2300,49 @@ class CaptureTab(QWidget):
                 if guess.exists():
                     self._pose_calib_edit.setText(str(guess))
         self._pose_panel.setVisible(True)
+        self._refresh_pose_sensor()
+
+    # -- Movesense live data in the Live Pose panel -------------------------
+
+    def _wire_movesense_live(self, panel) -> None:
+        """Show *panel*'s live stream in the Live Pose panel."""
+        panel.live_stream_changed.connect(self._on_live_stream_changed)
+        panel.sensor_state_changed.connect(lambda *_a: self._refresh_pose_sensor())
+        panel._serial_edit.textChanged.connect(lambda _t: self._refresh_pose_sensor())
+        panel.inline_chart_shown = lambda: not self._pose_panel.isHidden()
+        self._refresh_pose_sensor()
+
+    def _on_live_stream_changed(self, rec) -> None:
+        if rec is None:
+            self._pose_sensor_view.detach()
+        else:
+            self._pose_sensor_view.attach(rec)
+        self._refresh_pose_sensor()
+
+    def _refresh_pose_sensor(self) -> None:
+        ms = self._movesense
+        rec = ms.live_recorder
+        if rec is not None and self._pose_sensor_view.recorder is not rec:
+            self._pose_sensor_view.attach(rec)  # stream started before the panel opened
+        streaming = rec is not None
+        session = ms.session
+        own = streaming and session is not None and session.record.sensor_only
+        blocker = "" if streaming else ms.live_stream_blocker()
+        self._pose_sensor_btn.setText("■  Stop sensor stream" if streaming else "▶  Stream sensor")
+        # A stream that belongs to a video recording stops with the video.
+        self._pose_sensor_btn.setEnabled(own if streaming else not blocker)
+        if streaming:
+            msg = "" if own else "Streaming with the video recording."
+        else:
+            msg = blocker or "Live ECG / acceleration / heart rate from the Movesense sensor."
+        self._pose_sensor_msg.setText(msg)
+
+    def _on_pose_sensor_clicked(self) -> None:
+        if self._movesense.live_recorder is not None:
+            self._movesense.stop_live_stream()
+        else:
+            self._movesense.start_live_stream()
+        self._refresh_pose_sensor()
 
     def _on_pose_close_clicked(self) -> None:
         """Stop live tracking (if running) and hide the panel."""

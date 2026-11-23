@@ -83,6 +83,13 @@ notification, `<prefix>_movesense_stream_raw.bin`. **Stop stream** ends it; a
 video stream stops with the video; a lost link stops it and keeps the data. The
 sensor must stay in range; at high rates, expect losses.
 
+**Live Pose panel → Movesense live.** **Stream sensor** streams the sensor next
+to the live pose (ECG, acc, HR charted inline, no separate window). This works
+whichever of Onboard / Stream is selected. It is a sensor-only stream recording
+(`ms_<date>_<time>`), saved when stopped. When Start Recording starts the
+recording's own sensor session, this stream is saved first. While the Live Pose
+panel is open, any stream is shown there instead of popping up the chart window.
+
 Streamed samples are timed by the sensor timestamps, mapped to the host clock
 through the earliest packet arrivals. Payload layouts for raw ECG and IMU9
 follow Movesense's GSP sample client. The layouts for Acc, Gyro, IMU6, ECG mV

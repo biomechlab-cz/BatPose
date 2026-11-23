@@ -1,5 +1,11 @@
 """
-Side-by-side small previews of left/right videos with 2D pose-estimation overlay.
+Previews of the left/right videos with the 2D pose-estimation overlay.
+
+The two frames sit side by side (``orientation="horizontal"``) or stacked
+(``"vertical"``) and scale with the widget, keeping the video aspect ratio.
+:class:`PoseViewsRow` places a :class:`Pose2DPreview` and the 3D viewer in one
+row: the previews take the width their height allows and the 3D view fills the
+rest, so dragging a splitter above / below the row resizes both together.
 
 Used in the Reconstruction and Analysis tabs so the user can sanity-check that
 the 2D detections align with the actual person.
@@ -19,9 +25,9 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QMutex, QMutexLocker, Qt, QThread, QWaitCondition, Signal
-from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import QMutex, QMutexLocker, QRect, QSize, Qt, QThread, QWaitCondition, Signal
+from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtWidgets import QBoxLayout, QSizePolicy, QWidget
 
 # COCO-17 edges (kept in sync with viewer3d.COCO17_EDGES).
 COCO17_EDGES = [
@@ -55,7 +61,13 @@ _BGR_JOINT = (0, 255, 255)  # yellow dots
 _MIN_DRAW_CONF = 0.1
 
 PREVIEW_W = 320
-PREVIEW_H = 180
+PREVIEW_H = 200
+#: decoded frames are scaled to the view size, but never above this (CPU)
+MAX_DECODE_W = 1280
+#: aspect ratio until the first frame arrives (1920x1200)
+DEFAULT_ASPECT = 1.6
+#: gap between the two frames and between the previews and the 3D view
+GAP = 4
 
 
 def _edge_color_bgr(i: int, j: int) -> tuple[int, int, int]:
@@ -116,20 +128,26 @@ def _draw_overlay(frame: np.ndarray, kps_t: np.ndarray, conf_t: np.ndarray) -> N
             cv2.circle(frame, pt, 3, _BGR_JOINT, -1, cv2.LINE_AA)
 
 
-def _frame_to_qimage(frame_bgr: np.ndarray) -> QImage:
+def _frame_to_qimage(
+    frame_bgr: np.ndarray, size: tuple[int, int] = (PREVIEW_W, PREVIEW_H)
+) -> QImage:
     """Convert a BGR frame to a scaled, self-owned QImage (safe to cross threads)."""
+    h, w = frame_bgr.shape[:2]
+    tw = max(16, min(int(size[0]), MAX_DECODE_W))
+    th = max(16, int(size[1]))
+    scale = min(tw / w, th / h)
+    if scale < 1.0:  # shrink before the colour conversion: cheaper
+        frame_bgr = cv2.resize(
+            frame_bgr,
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
     if not rgb.flags["C_CONTIGUOUS"]:
         rgb = np.ascontiguousarray(rgb)
-    h, w = rgb.shape[:2]
+    h2, w2 = rgb.shape[:2]
     # .copy() detaches from the local numpy buffer (freed when this returns).
-    qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
-    return qimg.scaled(
-        PREVIEW_W,
-        PREVIEW_H,
-        Qt.AspectRatioMode.KeepAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
-    )
+    return QImage(rgb.data, w2, h2, w2 * 3, QImage.Format.Format_RGB888).copy()
 
 
 class _PreviewDecodeWorker(QThread):
@@ -142,6 +160,8 @@ class _PreviewDecodeWorker(QThread):
     """
 
     ready = Signal(int, object, object)  # frame_index, qimg_left|None, qimg_right|None
+    #: width / height of the source video (first decoded frame)
+    aspect_known = Signal(float)
 
     def __init__(
         self,
@@ -164,6 +184,13 @@ class _PreviewDecodeWorker(QThread):
         self._abort = False
         self._last_l = -2
         self._last_r = -2
+        self._size = (PREVIEW_W, PREVIEW_H)
+        self._aspect_sent = False
+
+    def set_target_size(self, w: int, h: int) -> None:
+        """Size of one preview frame on screen (decoded frames are scaled to it)."""
+        with QMutexLocker(self._mutex):
+            self._size = (int(w), int(h))
 
     def request(self, frame: int) -> None:
         with QMutexLocker(self._mutex):
@@ -238,16 +265,80 @@ class _PreviewDecodeWorker(QThread):
             self._last_l = t
         else:
             self._last_r = t
+        if not self._aspect_sent and frame.shape[0] > 0:
+            self._aspect_sent = True
+            self.aspect_known.emit(frame.shape[1] / frame.shape[0])
         if kps is not None and conf is not None and t < kps.shape[0]:
             _draw_overlay(frame, kps[t], conf[t])
-        return _frame_to_qimage(frame)
+        with QMutexLocker(self._mutex):
+            size = self._size
+        return _frame_to_qimage(frame, size)
+
+
+class _FrameView(QWidget):
+    """One preview frame: the image scaled to fit (aspect kept), caption on top."""
+
+    def __init__(self, caption: str, placeholder: str, parent=None) -> None:
+        super().__init__(parent)
+        self._caption = caption
+        self._text = placeholder
+        self._image: QImage | None = None
+        self.setMinimumSize(80, 50)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def text(self) -> str:
+        return self._text
+
+    def setText(self, text: str) -> None:  # noqa: N802 (QLabel-like)
+        self._text = text
+        self.update()
+
+    def image(self) -> QImage | None:
+        return self._image
+
+    def set_image(self, image: QImage | None) -> None:
+        self._image = image if image is not None and not image.isNull() else None
+        self.update()
+
+    def image_rect(self) -> QRect:
+        """Where the image is drawn (centred, aspect kept)."""
+        if self._image is None:
+            return self.rect()
+        size = self._image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        x = (self.width() - size.width()) // 2
+        y = (self.height() - size.height()) // 2
+        return QRect(x, y, size.width(), size.height())
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 (Qt API)
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#1e1e1e"))
+        if self._image is not None:
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.drawImage(self.image_rect(), self._image)
+        else:
+            p.setPen(QColor("#888"))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._text)
+        p.setPen(QColor("#333"))
+        p.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        # Caption in the image's top-left corner (stays with the frame).
+        r = self.image_rect()
+        font = p.font()
+        font.setPointSize(8)
+        font.setBold(True)
+        p.setFont(font)
+        tw = p.fontMetrics().horizontalAdvance(self._caption) + 8
+        box = QRect(r.left() + 3, r.top() + 3, tw, 16)
+        p.fillRect(box, QColor(0, 0, 0, 150))
+        p.setPen(QColor("#ddd"))
+        p.drawText(box, Qt.AlignmentFlag.AlignCenter, self._caption)
+        p.end()
 
 
 class Pose2DPreview(QWidget):
     """
-    Two small video frames side-by-side (left / right camera), each with the
-    detected COCO-17 skeleton drawn on top.  show_frame(t) requests both videos
-    be shown at frame t; decoding happens on a background thread.
+    Two video frames (left / right camera), each with the detected COCO-17
+    skeleton drawn on top, side by side or stacked.  show_frame(t) requests both
+    videos be shown at frame t; decoding happens on a background thread.
 
     set_data() takes optional video paths and pose2d NPZ paths; either side is
     independent — if e.g. pose2d_left.npz is missing, the left preview shows the
@@ -256,46 +347,61 @@ class Pose2DPreview(QWidget):
 
     PREVIEW_W = PREVIEW_W
     PREVIEW_H = PREVIEW_H
+    #: the video aspect ratio became known (or changed): relayout
+    aspect_changed = Signal(float)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, orientation: str = "horizontal") -> None:
         super().__init__(parent)
         self._worker: _PreviewDecodeWorker | None = None
+        self._orientation = orientation
+        self.aspect = DEFAULT_ASPECT
         self._setup_ui()
 
     def _setup_ui(self) -> None:
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(2)
-
-        title_row = QHBoxLayout()
-        lbl_l = QLabel("Left 2D")
-        lbl_r = QLabel("Right 2D")
-        for lbl in (lbl_l, lbl_r):
-            lbl.setStyleSheet("color: #aaa; font-size: 10px; font-weight: bold;")
-            lbl.setFixedWidth(self.PREVIEW_W)
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_row.addWidget(lbl_l)
-        title_row.addWidget(lbl_r)
-        title_row.addStretch()
-        outer.addLayout(title_row)
-
-        img_row = QHBoxLayout()
-        img_row.setSpacing(4)
-        self._left_lbl = self._make_image_label("(no left preview yet)")
-        self._right_lbl = self._make_image_label("(no right preview yet)")
-        img_row.addWidget(self._left_lbl)
-        img_row.addWidget(self._right_lbl)
-        img_row.addStretch()
-        outer.addLayout(img_row)
-
-    def _make_image_label(self, placeholder: str) -> QLabel:
-        lbl = QLabel(placeholder)
-        lbl.setFixedSize(self.PREVIEW_W, self.PREVIEW_H)
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setStyleSheet(
-            "background-color: #1e1e1e; color: #888; font-size: 11px; border: 1px solid #333;"
+        direction = (
+            QBoxLayout.Direction.TopToBottom
+            if self._orientation == "vertical"
+            else QBoxLayout.Direction.LeftToRight
         )
-        return lbl
+        box = QBoxLayout(direction, self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(GAP)
+        self._left_lbl = _FrameView("Left 2D", "(no left preview yet)")
+        self._right_lbl = _FrameView("Right 2D", "(no right preview yet)")
+        box.addWidget(self._left_lbl, 1)
+        box.addWidget(self._right_lbl, 1)
+
+    @property
+    def orientation(self) -> str:
+        return self._orientation
+
+    def width_for_height(self, h: int) -> int:
+        """Width at which both frames fill height *h* exactly."""
+        if self._orientation == "vertical":
+            return max(0, int((h - GAP) / 2 * self.aspect))
+        return max(0, int(2 * h * self.aspect + GAP))
+
+    def frame_size(self) -> QSize:
+        return self._left_lbl.size()
+
+    def sizeHint(self) -> QSize:  # noqa: N802 (Qt API)
+        if self._orientation == "vertical":
+            return QSize(PREVIEW_W, 2 * PREVIEW_H + GAP)
+        return QSize(2 * PREVIEW_W + GAP, PREVIEW_H)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        self._send_target_size()
+
+    def _send_target_size(self) -> None:
+        if self._worker is not None:
+            sz = self._left_lbl.size()
+            self._worker.set_target_size(sz.width(), sz.height())
+
+    def _on_aspect(self, aspect: float) -> None:
+        if aspect > 0 and abs(aspect - self.aspect) > 1e-3:
+            self.aspect = float(aspect)
+            self.aspect_changed.emit(self.aspect)
 
     # ------------------------------------------------------------------
     # Public API
@@ -342,6 +448,8 @@ class Pose2DPreview(QWidget):
                 parent=self,
             )
             self._worker.ready.connect(self._on_frame_ready)
+            self._worker.aspect_known.connect(self._on_aspect)
+            self._send_target_size()
             self._worker.start()
             self.show_frame(0)
 
@@ -368,8 +476,8 @@ class Pose2DPreview(QWidget):
                 pass
             self._worker.stop()
             self._worker = None
-        self._left_lbl.setPixmap(QPixmap())
-        self._right_lbl.setPixmap(QPixmap())
+        self._left_lbl.set_image(None)
+        self._right_lbl.set_image(None)
         self._left_lbl.setText("(no left preview yet)")
         self._right_lbl.setText("(no right preview yet)")
 
@@ -379,9 +487,9 @@ class Pose2DPreview(QWidget):
 
     def _on_frame_ready(self, _frame: int, qimg_l, qimg_r) -> None:
         if qimg_l is not None and not qimg_l.isNull():
-            self._left_lbl.setPixmap(QPixmap.fromImage(qimg_l))
+            self._left_lbl.set_image(qimg_l)
         if qimg_r is not None and not qimg_r.isNull():
-            self._right_lbl.setPixmap(QPixmap.fromImage(qimg_r))
+            self._right_lbl.set_image(qimg_r)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -390,3 +498,44 @@ class Pose2DPreview(QWidget):
     def closeEvent(self, event):  # noqa: N802 (Qt API)
         self.clear()
         super().closeEvent(event)
+
+
+class PoseViewsRow(QWidget):
+    """The 2D previews and the 3D viewer in one row.
+
+    The previews take the width that fills the row's height (video aspect kept,
+    at most :attr:`max_preview_frac` of the row) and the 3D view fills the rest,
+    flush against them.  Make the row taller (e.g. with a splitter) and the
+    videos grow and push the 3D view right; shorter and it follows them back.
+    """
+
+    def __init__(self, preview: Pose2DPreview, viewer: QWidget, parent=None) -> None:
+        super().__init__(parent)
+        self.preview = preview
+        self.viewer = viewer
+        self.max_preview_frac = 0.7
+        self.min_viewer_w = 200
+        preview.setParent(self)
+        viewer.setParent(self)
+        preview.aspect_changed.connect(lambda _a: self._relayout())
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumSize(320, 120)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 (Qt API)
+        ph = self.preview.sizeHint()
+        return QSize(ph.width() + 400, ph.height())
+
+    def preview_width(self, w: int, h: int) -> int:
+        cap = min(int(w * self.max_preview_frac), w - self.min_viewer_w - GAP)
+        return max(0, min(self.preview.width_for_height(h), cap))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        self._relayout()
+
+    def _relayout(self) -> None:
+        w, h = self.width(), self.height()
+        pw = self.preview_width(w, h)
+        self.preview.setGeometry(0, 0, pw, h)
+        x = pw + GAP if pw else 0
+        self.viewer.setGeometry(x, 0, max(0, w - x), h)

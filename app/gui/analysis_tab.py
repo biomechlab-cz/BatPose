@@ -3,7 +3,7 @@ Analysis tab — biomechanical joint-angle inspection, segmentation, and export.
 
 Layout (right panel)
     ┌──────────────────────────────────────────────────────────────┐
-    │  Left 2D preview  │  Right 2D preview  │  3D viewer         │  ← top row
+    │  Left 2D  │  Right 2D  │  3D viewer (fills the rest)        │  ← top row
     ├──────────────────────────────────────────────────────────────┤
     │                    Angle time-series plot                    │  ← middle (stretch)
     ├──────────────────────────────────────────────────────────────┤
@@ -71,7 +71,7 @@ from app.biomech import (
     compute_symmetry_index,
 )
 from app.gui.layout_state import remember_splitter
-from app.gui.pose2d_preview import Pose2DPreview, derive_pose2d_paths
+from app.gui.pose2d_preview import Pose2DPreview, PoseViewsRow, derive_pose2d_paths
 from app.gui.sensor_plots import SensorPlotsWidget
 from app.gui.viewer3d import SkeletonViewer3D
 from app.movesense.stats import OVERLAY_CHANNELS, channel_series, sensor_stats
@@ -496,7 +496,7 @@ class AnalysisTab(QWidget):
         return msg
 
     def _set_pose_views_visible(self, visible: bool) -> None:
-        self._top_splitter.setVisible(visible)
+        self._pose_row.setVisible(visible)
         self._plot_widget.setVisible(visible)
         self._sensor_plots.link_x(self._plot_widget.getPlotItem() if visible else None)
 
@@ -894,23 +894,14 @@ class AnalysisTab(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
 
-        # ── Top row: 2D previews + 3D viewer ─────────────────────────
-        top_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self._top_splitter = top_splitter
-
-        self._preview_2d = Pose2DPreview()
-        top_splitter.addWidget(self._preview_2d)
-
+        # ── Top row: 2D previews side by side, 3D viewer flush to their right.
+        # The row's height is set by the splitter below it; the videos scale
+        # with it and the 3D view takes the remaining width.
+        self._preview_2d = Pose2DPreview(orientation="horizontal")
         self._viewer = SkeletonViewer3D()
-        top_splitter.addWidget(self._viewer)
-        # Give the 3D viewer equal share with the 2 camera panels (640+640 vs viewer)
-        top_splitter.setStretchFactor(0, 2)
-        top_splitter.setStretchFactor(1, 1)
-        remember_splitter(top_splitter, "analysis/top")
+        self._pose_row = PoseViewsRow(self._preview_2d, self._viewer)
 
-        layout.addWidget(top_splitter)
-
-        # ── Angle plot + Movesense plots (fill remaining space) ──────
+        # ── Angle plot + Movesense plots ─────────────────────────────
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self._build_plot())
         self._sensor_plots = SensorPlotsWidget()
@@ -921,7 +912,17 @@ class AnalysisTab(QWidget):
         split.addWidget(self._sensor_plots)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
-        layout.addWidget(split, 1)
+
+        # Drag the border between videos and charts to share the height.
+        view_split = QSplitter(Qt.Orientation.Vertical)
+        view_split.addWidget(self._pose_row)
+        view_split.addWidget(split)
+        view_split.setStretchFactor(0, 2)
+        view_split.setStretchFactor(1, 3)
+        if not remember_splitter(view_split, "analysis/views"):
+            view_split.setSizes([400, 600])  # videos get ~40% of the height
+        self._view_split = view_split
+        layout.addWidget(view_split, 1)
 
         # ── Playback controls ─────────────────────────────────────────
         layout.addWidget(self._build_playback_group())

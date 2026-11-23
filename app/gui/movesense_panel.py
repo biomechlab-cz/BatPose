@@ -90,6 +90,8 @@ class MovesensePanel(QGroupBox):
     #: sensor state for indicators: ("idle" | "starting" | "logging" | "streaming" |
     #: "stopped" | "failed", short label)
     sensor_state_changed = Signal(str, str)
+    #: a stream's live data started (StreamRecorder) / ended (None)
+    live_stream_changed = Signal(object)
 
     def __init__(self, runner=None, connect=default_device, scan=None, parent=None):
         super().__init__("Movesense sensor", parent)
@@ -114,6 +116,9 @@ class MovesensePanel(QGroupBox):
         self._folder = ""
         #: returns the capture output folder (set by CaptureTab)
         self.folder_provider: Callable[[], str] | None = None
+        #: returns True while another widget shows the live data (e.g. the Live
+        #: Pose panel); then a stream does not pop up the chart window
+        self.inline_chart_shown: Callable[[], bool] | None = None
         self._build()
         self._load_settings()
         self._serial_edit.textChanged.connect(lambda _t: self._refresh())
@@ -480,7 +485,14 @@ class MovesensePanel(QGroupBox):
 
     def _attach_live(self, rec) -> None:
         self._live_view.attach(rec)
-        self._show_live_window()
+        self.live_stream_changed.emit(rec)
+        if self.inline_chart_shown is None or not self.inline_chart_shown():
+            self._show_live_window()
+
+    @property
+    def live_recorder(self):
+        """The running stream's recorder (None without a stream)."""
+        return self._live_view.recorder
 
     def _show_live_window(self) -> None:
         rec = self._live_view.recorder
@@ -497,7 +509,10 @@ class MovesensePanel(QGroupBox):
         self._live_window.raise_()
 
     def _detach_live(self) -> None:
+        had = self._live_view.recorder is not None
         self._live_view.detach()
+        if had:
+            self.live_stream_changed.emit(None)
         win = self._live_window
         if win is not None:
             win.detach()
@@ -622,9 +637,53 @@ class MovesensePanel(QGroupBox):
             if on_started is not None:
                 on_started()
             return
-        self._start_session(
-            out_folder, prefix, sensor_only=False, on_started=on_started, on_failed=on_failed
-        )
+
+        def start() -> None:
+            self._start_session(
+                out_folder, prefix, sensor_only=False, on_started=on_started, on_failed=on_failed
+            )
+
+        if self._streaming() and self._session.record.sensor_only:
+            # A live check stream (e.g. from Live Pose) is running: save it and
+            # start the recording's own sensor session after it.
+            self._stop_stream_session("Live stream saved; starting the recording's sensor. ", start)
+            return
+        start()
+
+    def live_stream_blocker(self) -> str:
+        """Why :meth:`start_live_stream` cannot run now ("" = it can)."""
+        if not self.serial():
+            return "Enter or Scan a Movesense serial in the Movesense section first."
+        if self._streaming():
+            return ""
+        if self._logging() or self._starting:
+            return "The sensor is busy with an onboard log; stop it first."
+        if self._video_running:
+            return "Video recording in progress."
+        if self._runner.busy:
+            return "The sensor is busy."
+        return ""
+
+    def start_live_stream(self) -> None:
+        """Stream live data now (whatever the Onboard / Stream choice) for a check.
+
+        It is a normal sensor-only stream recording (``ms_<date>_<time>``), saved
+        when stopped.
+        """
+        if self._streaming() or self.live_stream_blocker():
+            return
+        folder = self._out_folder()
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            self._set_status(f"Cannot create {folder}: {exc}", "#e74c3c")
+            return
+        prefix = "ms_" + datetime.now().strftime("%Y%m%d_%H%M%S")
+        self._start_session(folder, prefix, sensor_only=True, stream=True)
+
+    def stop_live_stream(self) -> None:
+        if self._streaming() and self._session.record.sensor_only:
+            self._stop_stream_session()
 
     def start_sensor_only(self) -> None:
         """Start a sensor recording without video (prefix ``ms_<date>_<time>``)."""
@@ -653,6 +712,7 @@ class MovesensePanel(QGroupBox):
         sensor_only: bool,
         on_started: Callable[[], None] | None = None,
         on_failed: Callable[[str], None] | None = None,
+        stream: bool | None = None,
     ) -> None:
         def refuse(msg: str) -> None:
             self._set_status(msg, "#e67e22")
@@ -673,7 +733,7 @@ class MovesensePanel(QGroupBox):
         self._saved_label.setText("")
         self._start_failed = False
         self._starting = True
-        if self.mode() == "stream":
+        if stream if stream is not None else self.mode() == "stream":
             self._start_stream_session(out_folder, prefix, cfg, sensor_only, on_started, on_failed)
             return
         session = MovesenseSession.new(
@@ -780,7 +840,8 @@ class MovesensePanel(QGroupBox):
         self._runner.submit(go(), done, failed)
         self._refresh()
 
-    def _stop_stream_session(self, why: str = "") -> None:
+    def _stop_stream_session(self, why: str = "", then: Callable[[], None] | None = None) -> None:
+        """Stop the stream and save it; *then* runs afterwards (GUI thread)."""
         session = self._session
         if session is None or not self._streaming():
             return
@@ -792,10 +853,14 @@ class MovesensePanel(QGroupBox):
             self._show_saved(session)
             self._refresh()
             self.downloaded.emit(session.sidecar)
+            if then is not None:
+                then()
 
         def failed(exc: BaseException) -> None:
             self._detach_live()
             self._fail("Saving the stream failed")(exc)
+            if then is not None:
+                then()
 
         self._runner.submit(session.stop_stream(), done, failed)
         self._refresh()

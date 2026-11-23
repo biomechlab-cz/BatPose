@@ -36,7 +36,7 @@ from app.capture.preprocess import PreprocessSettings
 
 from .error_dialog import show_worker_error
 from .layout_state import remember_splitter
-from .pose2d_preview import Pose2DPreview, derive_pose2d_paths
+from .pose2d_preview import Pose2DPreview, PoseViewsRow, derive_pose2d_paths
 from .sensor_plots import SensorPlotsWidget
 from .viewer3d import SkeletonViewer3D
 from .workers import Pose2DWorker, Recon3DWorker
@@ -436,20 +436,17 @@ class ReconTab(QWidget):
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
 
-        # Top row: small 2D previews (sanity-check pose detection) | 3D viewer.
-        self._preview_2d = Pose2DPreview()
+        # Top row: the two 2D previews stacked (sanity-check pose detection),
+        # 3D viewer flush to their right; both follow the row's height.
+        self._preview_2d = Pose2DPreview(orientation="vertical")
         self._viewer = SkeletonViewer3D()
-        top_split = QSplitter(Qt.Orientation.Horizontal)
-        top_split.addWidget(self._preview_2d)
-        top_split.addWidget(self._viewer)
-        top_split.setStretchFactor(0, 0)
-        top_split.setStretchFactor(1, 1)
-        remember_splitter(top_split, "recon/top")
+        self._pose_row = PoseViewsRow(self._preview_2d, self._viewer)
+        self._pose_row.max_preview_frac = 0.5
 
         # Movesense ECG/HR/IMU plots below, full width (hidden without sensor data).
         self._sensor_plots = SensorPlotsWidget()
         view_split = QSplitter(Qt.Orientation.Vertical)
-        view_split.addWidget(top_split)
+        view_split.addWidget(self._pose_row)
         view_split.addWidget(self._sensor_plots)
         view_split.setStretchFactor(0, 3)
         view_split.setStretchFactor(1, 2)
