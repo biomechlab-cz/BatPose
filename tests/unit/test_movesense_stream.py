@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import struct
 
 import numpy as np
@@ -170,3 +171,27 @@ def test_stream_needs_connection(tmp_path):
     s = MovesenseSession.new(str(tmp_path / "x"), "SIM3", LogConfig(), mode="stream")
     with pytest.raises(RuntimeError, match="Connect"):
         asyncio.run(s.start_stream(StreamRecorder(s.record.paths), None))
+
+
+def test_unsaved_stream_writes_nothing_until_saved(tmp_path):
+    prefix = str(tmp_path / "ms_check")
+
+    async def go():
+        async with _connect("SIM4") as dev:
+            s = MovesenseSession.new(prefix, "SIM4", LogConfig(), sensor_only=True, mode="stream")
+            rec = StreamRecorder(s.record.paths, keep_raw=True)
+            await s.start_stream(rec, dev, persist=False)
+            await asyncio.sleep(0.5)
+            await s.stop_stream(save=False)
+            return s
+
+    s = asyncio.run(go())
+    assert s.state == State.STOPPED and s.unsaved_stream
+    assert not list(tmp_path.iterdir())  # nothing on disk
+    npz = s.save_stream(str(tmp_path / "sub" / "kept"))
+    assert s.state == State.DOWNLOADED and not s.unsaved_stream
+    assert npz.endswith("kept_movesense.npz") and os.path.exists(npz)
+    raw = tmp_path / "sub" / "kept_movesense_stream_raw.bin"
+    assert raw.stat().st_size > 100
+    data, s2 = load_for_prefix(str(tmp_path / "sub" / "kept"))
+    assert s2.record.prefix == "kept" and "ecg" in data.streams

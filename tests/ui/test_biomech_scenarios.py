@@ -188,8 +188,8 @@ class TestScenario1Loading:
     def test_slider_range_equals_t_minus_1(self, tab):
         assert tab._slider.maximum() == 59
 
-    def test_person_combo_has_one_entry(self, tab):
-        assert tab._person_combo.count() == 1
+    def test_no_person_selector(self, tab):
+        assert not hasattr(tab, "_person_combo")  # single person only
 
     def test_fps_label_populated(self, tab):
         assert "30" in tab._fps_label.text()

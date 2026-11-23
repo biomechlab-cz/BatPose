@@ -24,6 +24,7 @@ rest in an immediately following DATA_PART2 packet with the same reference.
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import struct
@@ -199,7 +200,9 @@ class StreamRecorder:
     on the GUI thread (guarded by a lock).
     """
 
-    def __init__(self, paths: list[str], raw_path: str | None = None):
+    def __init__(self, paths: list[str], raw_path: str | None = None, keep_raw: bool = False):
+        """*raw_path*: dump every packet to that file as it arrives.  *keep_raw*
+        (without *raw_path*): keep the packets in memory for :meth:`write_raw`."""
         self.paths = [p for p in paths if path_kinds(p)]
         self._lock = threading.Lock()
         self._ch: dict[str, _Channel] = {}
@@ -213,10 +216,26 @@ class StreamRecorder:
         self._latest_ms: float | None = None
         self._started_ns = time.time_ns()
         self._raw = None
+        self._raw_mem: io.BytesIO | None = None
         self.raw_path = raw_path
         if raw_path:
             self._raw = open(raw_path, "wb")  # noqa: SIM115 - closed in close()
-            self._raw.write(json.dumps({"paths": self.paths}).encode() + b"\n")
+            self._raw.write(self._raw_header())
+        elif keep_raw:
+            self._raw = io.BytesIO()
+
+    def _raw_header(self) -> bytes:
+        return json.dumps({"paths": self.paths}).encode() + b"\n"
+
+    def write_raw(self, path: str) -> None:
+        """Write the packets kept in memory (``keep_raw=True``) as a raw dump."""
+        with self._lock:
+            buf = self._raw_mem if self._raw is None else self._raw
+            data = buf.getvalue() if isinstance(buf, io.BytesIO) else b""
+        with open(path, "wb") as fh:
+            fh.write(self._raw_header())
+            fh.write(data)
+        self.raw_path = path
 
     def kinds(self) -> list[str]:
         return list(self._ch)
@@ -367,6 +386,8 @@ class StreamRecorder:
 
     def close(self) -> None:
         with self._lock:
-            if self._raw is not None:
+            if isinstance(self._raw, io.BytesIO):
+                self._raw_mem = self._raw  # kept for write_raw()
+            elif self._raw is not None:
                 self._raw.close()
-                self._raw = None
+            self._raw = None

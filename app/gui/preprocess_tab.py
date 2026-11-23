@@ -42,7 +42,10 @@ from app.capture.preprocess import (
     preprocess_needs_review,
     save_preprocess,
 )
+from app.capture.recording_paths import find_last_recording, sibling_video_path
 
+from .project_paths import ProjectPaths
+from .recording_pair import ask_load_sibling
 from .viewer3d import COCO17_EDGES
 from .workers import _BaseWorker
 
@@ -71,7 +74,7 @@ class _TestPoseWorker(_BaseWorker):
         from app.pose2d.mediapipe_backend import MediaPipeBackend
         from app.pose2d.roi import wrap_backend
 
-        backend = wrap_backend(MediaPipeBackend(num_poses=2, running_mode="image"), self._config)
+        backend = wrap_backend(MediaPipeBackend(running_mode="image"), self._config)
         try:
             return backend.detect(self._frame)
         finally:
@@ -82,6 +85,8 @@ class _CameraPanel(QWidget):
     """One camera: frame viewer with mask rectangles and a square ROI."""
 
     changed = Signal()
+    #: the user picked a video with Load video… (path)
+    video_browsed = Signal(str)
 
     def __init__(self, side: str, parent: QWidget | None = None, still: bool = False):
         """*still*: edit a single snapshot (live setup dialog) instead of a video —
@@ -244,6 +249,14 @@ class _CameraPanel(QWidget):
         self._view.autoRange()
         self._update_buttons()
 
+    def update_frame(self, bgr: np.ndarray) -> None:
+        """Replace the still frame (live view) keeping the rectangles and the zoom."""
+        if self._frame is None or self._frame.shape != bgr.shape:
+            self.set_image(bgr)  # first frame / size changed: full rebuild
+            return
+        self._frame = bgr
+        self._render()
+
     def load_video(self, path: str) -> bool:
         cap = cv2.VideoCapture(path)
         if not cap.isOpened():
@@ -329,8 +342,8 @@ class _CameraPanel(QWidget):
             start,
             "Video files (*.mp4 *.avi *.mov *.mkv);;All files (*)",
         )
-        if path:
-            self.load_video(path)
+        if path and self.load_video(path):
+            self.video_browsed.emit(path)
 
     def _frame_size(self) -> tuple[int, int] | None:
         if self._frame is None:
@@ -674,6 +687,8 @@ class PreprocessTab(QWidget):
         self._project_dir: str | None = None
         self._recon_videos: VideoProvider | None = None
         self._calib_videos: VideoProvider | None = None
+        #: returns the folder recordings are written to (Capture tab output)
+        self.capture_folder_provider: Callable[[], str] | None = None
         self._setup_ui()
 
     def _setup_ui(self) -> None:
@@ -690,6 +705,9 @@ class PreprocessTab(QWidget):
         root.addWidget(intro)
 
         src_row = QHBoxLayout()
+        self._load_last_btn = QPushButton("Load last recording")
+        self._load_last_btn.clicked.connect(self._on_load_last_recording)
+        src_row.addWidget(self._load_last_btn)
         self._use_recon_btn = QPushButton("Load videos from Reconstruction tab")
         self._use_recon_btn.clicked.connect(lambda: self._load_from(self._recon_videos))
         self._use_calib_btn = QPushButton("Load videos from Calibration tab")
@@ -704,6 +722,8 @@ class PreprocessTab(QWidget):
         self._right = _CameraPanel("right")
         self._left.changed.connect(self._on_changed)
         self._right.changed.connect(self._on_changed)
+        self._left.video_browsed.connect(lambda p: self._offer_sibling("left", p))
+        self._right.video_browsed.connect(lambda p: self._offer_sibling("right", p))
         panels.addWidget(self._left)
         panels.addWidget(self._right)
         root.addLayout(panels, stretch=1)
@@ -727,6 +747,52 @@ class PreprocessTab(QWidget):
         root.addWidget(self._status)
 
     # ── Public API ───────────────────────────────────────────────────
+
+    # ── recordings: last one, matching left/right pair ───────────────
+
+    def _capture_folder(self) -> str:
+        if self.capture_folder_provider is not None:
+            folder = self.capture_folder_provider()
+            if folder:
+                return folder
+        return ProjectPaths(self._project_dir).capture if self._project_dir else ""
+
+    def refresh_last_recording(self) -> None:
+        pair = find_last_recording(self._capture_folder())
+        self._load_last_btn.setEnabled(pair is not None)
+        self._load_last_btn.setToolTip(
+            f"Load the most recent recording:\n{Path(pair[0]).name} / {Path(pair[1]).name}"
+            if pair
+            else "No recordings found in the capture folder yet."
+        )
+
+    def _on_load_last_recording(self) -> None:
+        pair = find_last_recording(self._capture_folder())
+        if pair is None:
+            self._status.setText("No recordings found in the capture folder.")
+            return
+        self.load_videos(*pair)
+        self._status.setText(f"Loaded {Path(pair[0]).name} / {Path(pair[1]).name}")
+
+    def load_videos(self, left: str | None, right: str | None) -> None:
+        if left:
+            self._left.load_video(left)
+        if right:
+            self._right.load_video(right)
+
+    def video_paths(self) -> tuple[str, str]:
+        return self._left.video_path, self._right.video_path
+
+    def _offer_sibling(self, side: str, path: str) -> None:
+        """After Load video…, offer the matching video of the other camera."""
+        other_side = "right" if side == "left" else "left"
+        other = self._right if side == "left" else self._left
+        if ask_load_sibling(self, path, side, other.video_path):
+            other.load_video(sibling_video_path(path, side, other_side))
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        self.refresh_last_recording()
 
     def set_video_providers(self, recon: VideoProvider | None, calib: VideoProvider | None) -> None:
         """Callables returning (left, right) video paths from the other tabs."""

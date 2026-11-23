@@ -189,7 +189,6 @@ class Pose2DWorker(_BaseWorker):
         out_left: str,
         out_right: str,
         backend_name: str = "mediapipe",
-        num_poses: int = 2,
         preprocess_left=None,
         preprocess_right=None,
         parent=None,
@@ -200,7 +199,6 @@ class Pose2DWorker(_BaseWorker):
         self._out_left = out_left
         self._out_right = out_right
         self._backend_name = backend_name
-        self._num_poses = num_poses
         # CameraPreprocess (masks + square ROI) per camera; None = raw frames.
         self._preprocess = {"left": preprocess_left, "right": preprocess_right}
 
@@ -212,7 +210,7 @@ class Pose2DWorker(_BaseWorker):
             # analysed independently, which avoids MediaPipe's internal temporal
             # smoothing that blurs fast-movement keypoints.  Temporal coherence
             # is restored afterwards by the OneEuro filter in the 3D pipeline.
-            return MediaPipeBackend(num_poses=self._num_poses, running_mode="image")
+            return MediaPipeBackend(running_mode="image")
         elif self._backend_name == "rtmpose":
             from app.pose2d.rtmpose_backend import RTMPoseBackend
 
@@ -410,10 +408,13 @@ class CaptureWorker(_BaseWorker):
         self._do_record: bool = False
         self._out_left: str = ""
         self._out_right: str = ""
+        self._subject: dict | None = None
 
-    def begin_recording(self, out_left: str, out_right: str) -> None:
+    def begin_recording(self, out_left: str, out_right: str, subject: dict | None = None) -> None:
+        """Start writing; *subject* (name / id / notes) goes into ``_sync.json``."""
         self._out_left = out_left
         self._out_right = out_right
+        self._subject = dict(subject) if subject else None
         self._do_record = True
 
     def end_recording(self) -> None:
@@ -597,6 +598,8 @@ class CaptureWorker(_BaseWorker):
                 "rec_start_unix_ns": rec_stats.get("rec_start_unix_ns"),
                 **(info() if callable(info) else {}),
             }
+            if self._subject:
+                summary["subject"] = self._subject
             try:
                 with open(
                     self._sync_summary_path(self._out_left, self._out_right),

@@ -23,7 +23,6 @@ def build_parser() -> argparse.ArgumentParser:
         default="mediapipe",
         help="Pose backend (default: mediapipe)",
     )
-    p.add_argument("--num-poses", type=int, default=2, help="Max persons per frame")
     return p
 
 
@@ -36,7 +35,7 @@ def _make_backend(args: argparse.Namespace):
         # avoids MediaPipe's internal temporal smoothing blurring fast-movement
         # keypoints; temporal coherence is restored by the OneEuro filter in the
         # 3D step.  VIDEO mode is reserved for live tracking (ADR-006).
-        return MediaPipeBackend(num_poses=args.num_poses, running_mode="image")
+        return MediaPipeBackend(running_mode="image")
     elif args.backend == "rtmpose":
         try:
             from .rtmpose_backend import RTMPoseBackend

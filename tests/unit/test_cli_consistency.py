@@ -39,7 +39,7 @@ class TestPose2dCliImageMode:
         monkeypatch.setattr(mb, "MediaPipeBackend", _Fake)
         from app.pose2d.__main__ import _make_backend
 
-        _make_backend(SimpleNamespace(backend="mediapipe", num_poses=1))
+        _make_backend(SimpleNamespace(backend="mediapipe"))
         assert captured.get("running_mode") == "image"
 
 

@@ -26,7 +26,6 @@ import html
 import os
 import time
 from collections.abc import Callable
-from datetime import datetime
 
 from PySide6.QtCore import QSettings, Qt, QUrl, Signal
 from PySide6.QtGui import QIntValidator
@@ -46,6 +45,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from app.capture.recording_paths import auto_prefix
 from app.movesense import gsp
 from app.movesense.device import bleak_available
 from app.movesense.session import (
@@ -119,6 +119,8 @@ class MovesensePanel(QGroupBox):
         #: returns True while another widget shows the live data (e.g. the Live
         #: Pose panel); then a stream does not pop up the chart window
         self.inline_chart_shown: Callable[[], bool] | None = None
+        #: returns the subject metadata (name / id / notes) for new sessions
+        self.subject_provider: Callable[[], dict] | None = None
         self._build()
         self._load_settings()
         self._serial_edit.textChanged.connect(lambda _t: self._refresh())
@@ -168,6 +170,7 @@ class MovesensePanel(QGroupBox):
             "arrives is saved.  The sensor must stay in range; expect losses at high rates."
         )
         self._stream_radio.toggled.connect(lambda _c: self._refresh())
+        self._stream_radio.toggled.connect(lambda _c: self._update_warnings())
         mode.addWidget(self._onboard_radio)
         mode.addWidget(self._stream_radio)
         mode.addStretch()
@@ -210,6 +213,15 @@ class MovesensePanel(QGroupBox):
         )
         self._with_video_check.toggled.connect(self._wait_check.setEnabled)
         v.addWidget(self._wait_check)
+        self._stop_with_video_check = QCheckBox("Stop the sensor log when the video stops")
+        self._stop_with_video_check.setToolTip(
+            "Checked: Stop Recording also stops the onboard sensor log (the sensor must\n"
+            "be in range; it reboots, then Download… saves the log).\n"
+            "Unchecked: the sensor keeps logging until you press Stop sensor log\n"
+            "(e.g. while the subject is still out of range)."
+        )
+        self._with_video_check.toggled.connect(self._stop_with_video_check.setEnabled)
+        v.addWidget(self._stop_with_video_check)
 
         self._state_label = QLabel("")
         self._state_label.setStyleSheet("font-weight: bold;")
@@ -281,6 +293,10 @@ class MovesensePanel(QGroupBox):
         self._with_video_check.setChecked(_to_bool(s.value("movesense/with_video", True)))
         self._wait_check.setChecked(_to_bool(s.value("movesense/wait_for_sensor", False)))
         self._wait_check.setEnabled(self._with_video_check.isChecked())
+        self._stop_with_video_check.setChecked(
+            _to_bool(s.value("movesense/stop_with_video", False))
+        )
+        self._stop_with_video_check.setEnabled(self._with_video_check.isChecked())
         self._stream_radio.setChecked(str(s.value("movesense/mode", "onboard")) == "stream")
         self._update_warnings()
 
@@ -293,6 +309,7 @@ class MovesensePanel(QGroupBox):
         s.setValue("movesense/hr_on", self._hr_check.isChecked())
         s.setValue("movesense/with_video", self._with_video_check.isChecked())
         s.setValue("movesense/wait_for_sensor", self._wait_check.isChecked())
+        s.setValue("movesense/stop_with_video", self._stop_with_video_check.isChecked())
         s.setValue("movesense/mode", self.mode())
 
     # ── state ───────────────────────────────────────────────────────────────
@@ -332,7 +349,7 @@ class MovesensePanel(QGroupBox):
         return self._session is not None and self._session.state == State.LOGGING
 
     def _update_warnings(self) -> None:
-        self._warn_label.setText("\n".join(self.config().warnings()))
+        self._warn_label.setText("\n".join(self.config().warnings(self.mode())))
 
     def _set_status(self, text: str, color: str = "") -> None:
         self._status_label.setStyleSheet(f"color: {color};" if color else "")
@@ -374,8 +391,10 @@ class MovesensePanel(QGroupBox):
             self._main_btn.setText("Start sensor stream" if stream_mode else "Start sensor log")
             self._main_btn.setEnabled(not busy and not self._video_running and bool(self.serial()))
         stopped = self._session is not None and self._session.state == State.STOPPED
+        unsaved = self.has_unsaved_stream()
         self._download_btn.setVisible(not stream_mode or stopped)
         self._download_btn.setEnabled(not busy and stopped)
+        self._download_btn.setText("Save stream…" if unsaved else "Download…")
         self._erase_btn.setEnabled(not busy and not logging and bool(self.serial()))
         self._files_btn.setEnabled(not busy and bool(self.serial()) and not streaming)
         self._update_sensor_state()
@@ -389,6 +408,8 @@ class MovesensePanel(QGroupBox):
             return "streaming", "● sensor streaming"
         if self._logging():
             return "logging", "● sensor logging"
+        if sess is not None and sess.unsaved_stream:
+            return "stopped", "stream stopped — not saved"
         if sess is not None and sess.state == State.STOPPED:
             return "stopped", "sensor stopped — not downloaded"
         if self._start_failed:
@@ -644,11 +665,22 @@ class MovesensePanel(QGroupBox):
             )
 
         if self._streaming() and self._session.record.sensor_only:
-            # A live check stream (e.g. from Live Pose) is running: save it and
-            # start the recording's own sensor session after it.
-            self._stop_stream_session("Live stream saved; starting the recording's sensor. ", start)
+            # A live check stream (e.g. from Live Pose) is running: stop it (not
+            # saved) and start the recording's own sensor session after it.
+            self._stop_stream_session(
+                "Live check stream stopped (not saved); starting the recording's sensor. ",
+                start,
+                save=False,
+            )
             return
         start()
+
+    def _subject(self) -> dict:
+        return dict(self.subject_provider() or {}) if self.subject_provider else {}
+
+    def _sensor_only_prefix(self) -> str:
+        """``ms_<date>_<time>[_<subject id>]`` (the name never goes in file names)."""
+        return "ms_" + auto_prefix(self._subject().get("id", ""))
 
     def live_stream_blocker(self) -> str:
         """Why :meth:`start_live_stream` cannot run now ("" = it can)."""
@@ -667,8 +699,8 @@ class MovesensePanel(QGroupBox):
     def start_live_stream(self) -> None:
         """Stream live data now (whatever the Onboard / Stream choice) for a check.
 
-        It is a normal sensor-only stream recording (``ms_<date>_<time>``), saved
-        when stopped.
+        It is a sensor-only stream (``ms_<date>_<time>_<id>``), kept in memory:
+        nothing is written unless the user presses Save stream… after stopping.
         """
         if self._streaming() or self.live_stream_blocker():
             return
@@ -678,8 +710,7 @@ class MovesensePanel(QGroupBox):
         except OSError as exc:
             self._set_status(f"Cannot create {folder}: {exc}", "#e74c3c")
             return
-        prefix = "ms_" + datetime.now().strftime("%Y%m%d_%H%M%S")
-        self._start_session(folder, prefix, sensor_only=True, stream=True)
+        self._start_session(folder, self._sensor_only_prefix(), sensor_only=True, stream=True)
 
     def stop_live_stream(self) -> None:
         if self._streaming() and self._session.record.sensor_only:
@@ -695,8 +726,7 @@ class MovesensePanel(QGroupBox):
         except OSError as exc:
             self._set_status(f"Cannot create {folder}: {exc}", "#e74c3c")
             return
-        prefix = "ms_" + datetime.now().strftime("%Y%m%d_%H%M%S")
-        self._start_session(folder, prefix, sensor_only=True)
+        self._start_session(folder, self._sensor_only_prefix(), sensor_only=True)
 
     def _out_folder(self) -> str:
         if self.folder_provider is not None:
@@ -742,6 +772,7 @@ class MovesensePanel(QGroupBox):
             cfg,
             sensor_only=sensor_only,
             connect=self._connect,
+            subject=self._subject(),
         )
         self._session = session
         self._set_status("Starting sensor log…")
@@ -789,10 +820,24 @@ class MovesensePanel(QGroupBox):
         held = self._held()
         base = os.path.join(out_folder, prefix)
         session = MovesenseSession.new(
-            base, self.serial(), cfg, sensor_only=sensor_only, mode="stream", connect=self._connect
+            base,
+            self.serial(),
+            cfg,
+            sensor_only=sensor_only,
+            mode="stream",
+            connect=self._connect,
+            subject=self._subject(),
         )
+        # A stream that belongs to a video recording is saved with it (written as
+        # it arrives); a sensor-only / check stream stays in memory until saved.
+        persist = not sensor_only
         try:
-            rec = StreamRecorder(session.record.paths, raw_path=f"{base}_movesense_stream_raw.bin")
+            if persist:
+                rec = StreamRecorder(
+                    session.record.paths, raw_path=f"{base}_movesense_stream_raw.bin"
+                )
+            else:
+                rec = StreamRecorder(session.record.paths, keep_raw=True)
         except OSError as exc:
             self._starting = False
             self._start_failed = True
@@ -811,7 +856,7 @@ class MovesensePanel(QGroupBox):
         async def go():
             if not dev.connected:
                 await dev.connect()
-            await session.start_stream(rec, dev)
+            await session.start_stream(rec, dev, persist=persist)
 
         def done(_r) -> None:
             self._starting = False
@@ -840,19 +885,38 @@ class MovesensePanel(QGroupBox):
         self._runner.submit(go(), done, failed)
         self._refresh()
 
-    def _stop_stream_session(self, why: str = "", then: Callable[[], None] | None = None) -> None:
-        """Stop the stream and save it; *then* runs afterwards (GUI thread)."""
+    def _stop_stream_session(
+        self,
+        why: str = "",
+        then: Callable[[], None] | None = None,
+        save: bool | None = None,
+    ) -> None:
+        """Stop the stream; *then* runs afterwards (GUI thread).
+
+        *save* defaults to: a video recording's stream is saved, a sensor-only
+        stream is kept in memory for Save stream….
+        """
         session = self._session
         if session is None or not self._streaming():
             return
+        if save is None:
+            save = not session.record.sensor_only
         self._set_status("Stopping stream…")
 
         def done(data) -> None:
             self._detach_live()
-            self._set_status(f"{why}Stream saved. {data.summary()}", "#27ae60")
-            self._show_saved(session)
+            if save:
+                self._set_status(f"{why}Stream saved. {data.summary()}", "#27ae60")
+                self._show_saved(session)
+            else:
+                self._set_status(
+                    f"{why}Stream stopped — not saved. {data.summary()}  "
+                    "Press Save stream… to keep it.",
+                    "#2980b9",
+                )
             self._refresh()
-            self.downloaded.emit(session.sidecar)
+            if save:
+                self.downloaded.emit(session.sidecar)
             if then is not None:
                 then()
 
@@ -862,7 +926,7 @@ class MovesensePanel(QGroupBox):
             if then is not None:
                 then()
 
-        self._runner.submit(session.stop_stream(), done, failed)
+        self._runner.submit(session.stop_stream(save=save), done, failed)
         self._refresh()
 
     def video_stopped(self) -> None:
@@ -871,6 +935,9 @@ class MovesensePanel(QGroupBox):
             self._stop_stream_session("Video stopped. ")
             return
         if self._logging():
+            if self._stop_with_video_check.isChecked() and not self._session.record.sensor_only:
+                self._on_stop(auto=True)
+                return
             self._set_status(
                 "Video stopped — the sensor is still logging. When the subject is back "
                 "in range: Stop sensor log, then Download….",
@@ -880,8 +947,11 @@ class MovesensePanel(QGroupBox):
 
     # ── stop / download / erase ─────────────────────────────────────────────
 
-    def _on_stop(self) -> None:
-        """Stop the sensor log (it stays on the sensor) or a stream (saved now)."""
+    def _on_stop(self, auto: bool = False) -> None:
+        """Stop the sensor log (it stays on the sensor) or a stream.
+
+        *auto*: stopped because the video stopped (friendlier failure message).
+        """
         session = self._session
         if session is None:
             return
@@ -901,9 +971,17 @@ class MovesensePanel(QGroupBox):
 
         def failed(exc: BaseException) -> None:
             self._dev = None
-            self._fail("Stop failed (press again to retry)")(exc)
+            if auto:
+                self._fail(
+                    "Could not reach the sensor to stop it — it keeps logging; press "
+                    "Stop sensor log when it is back"
+                )(exc)
+            else:
+                self._fail("Stop failed (press again to retry)")(exc)
 
-        self._set_status("Stopping sensor log…")
+        self._set_status(
+            "Video stopped — stopping the sensor log…" if auto else "Stopping sensor log…"
+        )
         self._runner.submit(session.stop(dev=self._held()), done, failed)
         self._refresh()
 
@@ -923,9 +1001,35 @@ class MovesensePanel(QGroupBox):
                 break
         return path
 
+    def has_unsaved_stream(self) -> bool:
+        return self._session is not None and self._session.unsaved_stream
+
+    def save_stream(self, prefix: str | None = None) -> str | None:
+        """Save a stopped, unsaved stream (asks where unless *prefix*); returns the npz."""
+        session = self._session
+        if session is None or not session.unsaved_stream:
+            return None
+        if prefix is None:
+            prefix = self._ask_download_prefix(os.path.join(session.folder, session.record.prefix))
+            if not prefix:
+                return None
+        try:
+            path = session.save_stream(prefix)
+        except OSError as exc:
+            self._set_status(f"Cannot save to {prefix}: {exc}", "#e74c3c")
+            return None
+        self._set_status(f"Stream saved: {os.path.basename(path)}", "#27ae60")
+        self._show_saved(session)
+        self._refresh()
+        self.downloaded.emit(session.sidecar)
+        return path
+
     def _on_download(self) -> None:
         """Download a stopped log, by default next to (and named like) the video."""
         session = self._session
+        if session is not None and session.unsaved_stream:
+            self.save_stream()
+            return
         if session is None or session.state != State.STOPPED:
             return
         default = os.path.join(session.folder, session.record.prefix)
@@ -966,7 +1070,7 @@ class MovesensePanel(QGroupBox):
         if session is None:
             return
         if self._streaming():
-            self._stop_stream_session()
+            self._stop_stream_session(save=True)
             return
         if session.state == State.LOGGING:
             self._on_stop()
@@ -1046,7 +1150,7 @@ class MovesensePanel(QGroupBox):
     def set_folder(self, folder: str) -> None:
         """Pick up a sensor log that was started but not downloaded (e.g. after a restart)."""
         self._folder = folder
-        if self._logging() or not folder or not os.path.isdir(folder):
+        if self._logging() or self._pending() or not folder or not os.path.isdir(folder):
             return
         pending = find_pending(folder)
         if not pending:
@@ -1068,11 +1172,22 @@ class MovesensePanel(QGroupBox):
     def shutdown(self) -> None:
         self._save_settings()
         self._detach_live()
-        if self._streaming():  # keep what was streamed
-            try:
-                self._runner.run_blocking(self._session.stop_stream())
+        if self._streaming():
+            sensor_only = self._session.record.sensor_only
+            try:  # a video recording's stream is saved; a check stream is offered
+                self._runner.run_blocking(self._session.stop_stream(save=not sensor_only))
             except Exception:
                 pass
+        if self.has_unsaved_stream():
+            ans = QMessageBox.question(
+                self,
+                "Save the sensor stream?",
+                "The last Movesense stream was not saved. Save it before closing?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self.save_stream()
         dev, self._dev = self._dev, None
         if dev is not None and dev.connected:
             try:

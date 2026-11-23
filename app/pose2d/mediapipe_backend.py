@@ -52,14 +52,13 @@ class MediaPipeBackend(PoseBackend):
     Outputs COCO-17 keypoints via the MP_TO_COCO17 mapping defined in
     docs/skeleton_mapping.md.
 
-    Multi-person support: up to num_poses persons per frame (default 2).
+    Single person: one pose per frame (the output keeps the person axis, P = 1).
     """
 
     name = "mediapipe_full"
 
     def __init__(
         self,
-        num_poses: int = 2,
         model_complexity: str = "full",
         min_detection_confidence: float = 0.5,
         min_tracking_confidence: float = 0.5,
@@ -71,7 +70,6 @@ class MediaPipeBackend(PoseBackend):
         from mediapipe.tasks.python import vision
 
         self._mp = mp
-        self._num_poses = num_poses
         self._fps: float = 30.0
         self._frame_idx: int = 0
         # "video" → detect_for_video (temporal tracking; correct for a single
@@ -88,7 +86,7 @@ class MediaPipeBackend(PoseBackend):
         options = vision.PoseLandmarkerOptions(
             base_options=python.BaseOptions(model_asset_path=model_path),
             running_mode=rm,
-            num_poses=num_poses,
+            num_poses=1,
             min_pose_detection_confidence=min_detection_confidence,
             min_pose_presence_confidence=min_detection_confidence,
             min_tracking_confidence=min_tracking_confidence,
@@ -116,11 +114,10 @@ class MediaPipeBackend(PoseBackend):
             self._frame_idx += 1
             result = self._landmarker.detect_for_video(mp_image, timestamp_ms)
 
-        pose_lms_list = result.pose_landmarks or []
-        n_persons = max(1, len(pose_lms_list))
+        pose_lms_list = (result.pose_landmarks or [])[:1]
 
-        kps = np.zeros((n_persons, 17, 2), dtype=np.float32)
-        conf = np.zeros((n_persons, 17), dtype=np.float32)
+        kps = np.zeros((1, 17, 2), dtype=np.float32)
+        conf = np.zeros((1, 17), dtype=np.float32)
 
         for p_idx, pose_lms in enumerate(pose_lms_list):
             for coco_idx, mp_idx in enumerate(MP_TO_COCO17):

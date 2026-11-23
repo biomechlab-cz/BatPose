@@ -100,40 +100,12 @@ def reconstruct3d(
     conf_left = conf_left[:T_frames]
     conf_right = conf_right[:T_frames]
 
-    # Align person counts (take minimum) — warn if mismatch
-    P_r = kps_right.shape[1]
-    if P != P_r:
-        import warnings as _warnings
-
-        _pmsg = (
-            f"Person count mismatch: left={P}, right={P_r}. "
-            f"Truncating to {min(P, P_r)} person(s). "
-            "Ensure both videos were processed with the same pose backend."
-        )
-        _warnings.warn(_pmsg, UserWarning, stacklevel=2)
-        if progress_cb:
-            progress_cb(5, f"WARNING: {_pmsg}")
-        P = min(P, P_r)
-        kps_left = kps_left[:, :P]
-        kps_right = kps_right[:, :P]
-        conf_left = conf_left[:, :P]
-        conf_right = conf_right[:, :P]
-
-    # Multi-person honesty: there is NO cross-view identity matching — person
-    # slot p in the LEFT view is paired with slot p in the RIGHT view purely by
-    # detection order.  Reliable for one person; with several people crossing
-    # or detected in different orders the wrong bodies get triangulated.
-    if P > 1:
-        import warnings as _w
-
-        _mp_msg = (
-            f"{P} person slots: left/right are paired by detection ORDER (no "
-            "identity matching). Results are unreliable when people overlap or "
-            "cross between views."
-        )
-        _w.warn(_mp_msg, UserWarning, stacklevel=2)
-        if progress_cb:
-            progress_cb(6, f"WARNING: {_mp_msg}")
+    # Single person: older multi-person pose files keep their first person.
+    P = 1
+    kps_left = kps_left[:, :1]
+    kps_right = kps_right[:, :1]
+    conf_left = conf_left[:, :1]
+    conf_right = conf_right[:, :1]
 
     # Projection matrices in normalized image coordinates
     # Camera 1: P1 = [I | 0]

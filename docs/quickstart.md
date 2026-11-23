@@ -48,6 +48,23 @@ python -m app.gui
 ```
 
 Create or open a **project folder** via `File → New Project…` or `File → Open Project…`.
+Every default path then points into it:
+
+| What | Where |
+|---|---|
+| Recordings (videos, `_timestamps.csv`, `_sync.json`) and Movesense data | `<project>/capture/` |
+| Calibration | `<project>/calibration.yml` |
+| Masks / MediaPipe ROI | `<project>/preprocess.json` |
+| Subject (name / ID / notes) | `<project>/subject.json` |
+| 2D / 3D results | `<project>/pose2d_*.npz`, `<project>/<recording>.npz` |
+| CSV exports | `<project>/exports/` |
+
+Switching project resets these fields; paths remembered from the last session are
+used only when they lie inside the project.
+
+**Subject** (Live Capture tab): name, ID and notes go into every recording's
+`_sync.json` and the Movesense sidecar. Only the ID is used in file names: an empty
+File prefix gives `YYYYMMDD_HHMMSS_<ID>_left.avi` (date and time first).
 All intermediate files (calibration.yml, pose2d_*.npz, pose3d.npz) are written there.
 
 ---
@@ -136,17 +153,14 @@ python -m app.pose2d \
   --left  /path/to/left_exercise.mp4 \
   --right /path/to/right_exercise.mp4 \
   --outdir /path/to/project/ \
-  --backend mediapipe \
-  --num-poses 2
+  --backend mediapipe
 ```
 
 **First run note:** MediaPipe will download the `pose_landmarker_full.task` model (~28 MB)
 to `~/.cache/BatPose/` on first use.
 
-**Multi-person caveat:** with `--num-poses` > 1 the left/right person slots are paired by
-detection ORDER — there is no cross-view identity matching. Reliable for a single person;
-when several people overlap or cross between views, identities can swap and the wrong
-bodies get triangulated.
+**Single person:** BatPose tracks one person. MediaPipe detects one pose; RTMPose keeps
+the most confident one. Pose files keep a person axis of size 1 (`[T, 1, 17, …]`).
 
 Output files:
 - `pose2d_left.npz`  — keypoints `[T, P, 17, 2]` + conf `[T, P, 17]`

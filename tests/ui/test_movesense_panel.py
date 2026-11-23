@@ -210,8 +210,18 @@ def test_stream_start_connects_by_itself(panel, tmp_path):
     _pump_ble(panel, 0.4)
     assert "ecg" in panel._live_view.stats_text()
     panel._main_btn.click()
-    assert panel.session.state == State.DOWNLOADED
+    s = panel.session
+    assert s.state == State.STOPPED and s.unsaved_stream  # sensor-only: not saved yet
+    assert not list(tmp_path.glob("*movesense*"))  # nothing written
     assert panel._main_btn.text() == "Start sensor stream"
+    assert panel._download_btn.text() == "Save stream…" and panel._download_btn.isEnabled()
+    assert panel.sensor_state()[1] == "stream stopped — not saved"
+    panel._ask_download_prefix = lambda default: str(tmp_path / "kept")
+    panel._download_btn.click()
+    assert s.state == State.DOWNLOADED
+    assert (tmp_path / "kept_movesense.npz").exists()
+    assert (tmp_path / "kept_movesense.json").exists()
+    assert (tmp_path / "kept_movesense_stream_raw.bin").stat().st_size > 100
 
 
 def test_stream_stop_does_not_hang_without_unsubscribe_reply(panel, tmp_path):
@@ -225,7 +235,7 @@ def test_stream_stop_does_not_hang_without_unsubscribe_reply(panel, tmp_path):
     sensor.answer_unsubscribe = False
     t0 = time.monotonic()
     panel._main_btn.click()
-    assert panel.session.state == State.DOWNLOADED
+    assert panel.session.state == State.STOPPED
     assert time.monotonic() - t0 < 3.0  # 3 channels × 0.5 s wait, not 3 × timeout
 
 
@@ -270,8 +280,10 @@ def test_stream_link_loss_keeps_received_data(panel, tmp_path):
     _pump_ble(panel, 0.4)
     panel._dev.transport.drop_link()
     _pump_ble(panel, 0.05)
-    assert panel.session.state == State.DOWNLOADED
+    assert panel.session.unsaved_stream  # received data kept, offered for saving
     assert "link lost" in panel._status_label.text()
+    assert panel.save_stream(str(tmp_path / "lost")) is not None
+    assert (tmp_path / "lost_movesense.npz").exists()
 
 
 def test_capture_tab_record_toggle_drives_panel(qtbot, tmp_path):
@@ -510,9 +522,9 @@ def test_live_pose_streams_sensor_inline(qtbot, tmp_path):
     tab._pose_sensor_view.refresh()
     assert any(len(x) for x, _y in tab._pose_sensor_view.curve_data("acc"))
     tab._pose_sensor_btn.click()
-    assert s.state == State.DOWNLOADED
+    assert s.state == State.STOPPED and s.unsaved_stream
     assert tab._pose_sensor_view.recorder is None
-    assert (tmp_path / f"{s.record.prefix}_movesense.npz").exists()
+    assert not list(tmp_path.glob("*_movesense*"))  # not saved unless asked
     assert "Stream" in tab._pose_sensor_btn.text()
     panel.shutdown()
 
@@ -525,7 +537,8 @@ def test_live_check_stream_gives_way_to_recording(qtbot, tmp_path):
     check = panel.session
     _pump_ble(panel, 0.3)
     panel.start_for_recording(str(tmp_path), "take3")
-    assert check.state == State.DOWNLOADED  # the check stream was saved
+    assert check.state == State.STOPPED  # the check stream was stopped, not saved
+    assert not list(tmp_path.glob("ms_*"))
     rec = panel.session
     assert rec is not check and rec.record.prefix == "take3" and rec.state == State.LOGGING
     assert rec.record.mode == "onboard"  # the recording uses the user's choice

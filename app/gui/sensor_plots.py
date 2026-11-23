@@ -32,7 +32,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.capture.recording_paths import sync_summary_path, timestamps_path
 from app.movesense import data as msdata
 
 _PLOTS = (
@@ -243,15 +242,22 @@ class SensorPlotsWidget(QWidget):
         """Load the recording's Movesense data.  Returns a status message (or None)."""
         from app.capture.recording_paths import recording_prefix
 
-        self._fps = fps if fps > 0 else 30.0
         if not video_left or not video_right:
+            self._fps = fps if fps > 0 else 30.0
             self.clear()
             return None
+        return self.set_prefix(recording_prefix(video_left, video_right), n_frames, fps)
+
+    def set_prefix(self, prefix: str, n_frames: int, fps: float) -> str | None:
+        """Show recording *prefix*'s Movesense data against a pose of *n_frames*.
+
+        The video frame times come from ``<prefix>_timestamps.csv`` /
+        ``_sync.json`` when present (else frame / fps).
+        """
+        self._fps = fps if fps > 0 else 30.0
         self._set_sensor_only(False)
-        self._prefix = recording_prefix(video_left, video_right)
-        frame_unix = msdata.video_frame_unix_ns(
-            timestamps_path(video_left, video_right), sync_summary_path(video_left, video_right)
-        )
+        self._prefix = prefix
+        frame_unix = msdata.video_frame_unix_ns(f"{prefix}_timestamps.csv", f"{prefix}_sync.json")
         if frame_unix is not None and len(frame_unix):
             self._t0_unix = int(frame_unix[0])
             self._frame_x = (frame_unix - self._t0_unix).astype(np.float64) / 1e9

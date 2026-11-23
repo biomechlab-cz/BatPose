@@ -12,7 +12,6 @@ Layout (right panel)
 
 Left panel
     ├─ Angles checkboxes
-    ├─ Person selector
     ├─ Stats tabs: Recording | Segment | Asymmetry  (stretch to fill)
     └─ Region of Interest group
 
@@ -72,6 +71,7 @@ from app.biomech import (
 )
 from app.gui.layout_state import remember_splitter
 from app.gui.pose2d_preview import Pose2DPreview, PoseViewsRow, derive_pose2d_paths
+from app.gui.project_paths import ProjectPaths
 from app.gui.sensor_plots import SensorPlotsWidget
 from app.gui.viewer3d import SkeletonViewer3D
 from app.movesense.stats import OVERLAY_CHANNELS, channel_series, sensor_stats
@@ -293,6 +293,7 @@ class AnalysisTab(QWidget):
 
         # Data ────────────────────────────────────────────────────────────────
         self._pose3d_path: str | None = None
+        self._project_dir: str | None = None
         self._joints_zup: np.ndarray | None = None
         self._conf3d: np.ndarray | None = None
         self._angles: np.ndarray | None = None
@@ -407,13 +408,6 @@ class AnalysisTab(QWidget):
         self._conf3d = conf3d
         self._n_frames, self._n_persons = self._joints_zup.shape[:2]
         self._angles = self._compute_angles()
-
-        # Person combo
-        self._person_combo.blockSignals(True)
-        self._person_combo.clear()
-        for p in range(self._n_persons):
-            self._person_combo.addItem(str(p))
-        self._person_combo.blockSignals(False)
 
         # 3D viewer — world-frame data is already Z-up; the viewer must skip its
         # OpenCV→Z-up swap or the skeleton is rotated a second time.
@@ -653,15 +647,6 @@ class AnalysisTab(QWidget):
         self._overlay_group.setVisible(False)
         outer.addWidget(self._overlay_group)
 
-        # ── Person selector ───────────────────────────────────────────
-        p_row = QHBoxLayout()
-        p_row.addWidget(QLabel("Person:"))
-        self._person_combo = QComboBox()
-        self._person_combo.addItem("0")
-        self._person_combo.currentIndexChanged.connect(self._on_person_changed)
-        p_row.addWidget(self._person_combo, 1)
-        outer.addLayout(p_row)
-
         # ── Confidence threshold ──────────────────────────────────────
         # Keypoints below this confidence are treated as not-detected, so any
         # angle that relies on one becomes NaN (a gap in the plot).  Lets the
@@ -780,10 +765,19 @@ class AnalysisTab(QWidget):
         io_row = QHBoxLayout()
         load_btn = QPushButton("Load pose3d.npz…")
         load_btn.clicked.connect(self._on_browse_pose3d)
+        sensor_btn = QPushButton("Load sensor data…")
+        sensor_btn.setToolTip(
+            "Open a Movesense recording (<name>_movesense.json).\n"
+            "With a pose loaded it is shown under the angle chart, aligned to the video;\n"
+            "without one, the sensor recording is shown on its own (Sensor stats tab).\n"
+            "A recording's sensor data also loads by itself with its pose3d."
+        )
+        sensor_btn.clicked.connect(self._on_browse_sensor)
         export_btn = QPushButton("Export CSV…")
         export_btn.setToolTip("Export full angle time series to CSV")
         export_btn.clicked.connect(self._on_export_full_csv)
         io_row.addWidget(load_btn)
+        io_row.addWidget(sensor_btn)
         io_row.addWidget(export_btn)
         outer.addLayout(io_row)
 
@@ -1264,12 +1258,6 @@ class AnalysisTab(QWidget):
         hidden_ov = [k for k, c in self._overlay_curves.items() if not c.isVisible()]
         app_settings().setValue("analysis/legend_hidden/sensor", hidden_ov)
 
-    def _on_person_changed(self, _idx: int) -> None:
-        self._redraw_curves()
-        self._refresh_full_stats()
-        self._refresh_asymmetry_tab()
-        self._clear_segment_stats()
-
     def _on_conf_threshold_changed(self, _value: float) -> None:
         """Recompute angles at the new confidence threshold and refresh all views."""
         self._recompute_angles()
@@ -1358,7 +1346,7 @@ class AnalysisTab(QWidget):
             return
         f0, f1 = rng
         seg = self._angles[f0 : f1 + 1]
-        p = self._selected_person()
+        p = 0  # single person
         for k in range(len(self._defs())):
             stats = compute_extended_stats(seg, k, p, fps=self._fps)
             if stats is None:
@@ -1385,7 +1373,9 @@ class AnalysisTab(QWidget):
             return
         f0, f1 = rng
         label = self._roi_label_edit.text().strip() or "segment"
-        default_name = f"angles_{label}_{f0}-{f1}.csv"
+        default_name = self._paths().export_path(
+            f"{self._export_stem()}_angles_{label}_{f0}-{f1}.csv"
+        )
         path, _ = QFileDialog.getSaveFileName(self, "Save segment CSV", default_name, "CSV (*.csv)")
         if not path:
             return
@@ -1401,17 +1391,66 @@ class AnalysisTab(QWidget):
     # File I/O slots
     # =========================================================================
 
+    def set_project_dir(self, path: str) -> None:
+        self._project_dir = path
+
+    def _paths(self) -> ProjectPaths:
+        return ProjectPaths(self._project_dir)
+
     def _on_browse_pose3d(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Load pose3d.npz", "", "NumPy (*.npz)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load pose3d.npz", self._paths().start_dir(""), "NumPy (*.npz)"
+        )
         if path:
             self.load_pose3d(path)
+
+    def _ask_sensor_file(self) -> str | None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Movesense recording",
+            self._paths().start_dir("capture"),
+            "Movesense recording (*_movesense.json)",
+        )
+        return path or None
+
+    def _on_browse_sensor(self) -> None:
+        from app.movesense.session import SIDECAR_SUFFIX
+
+        path = self._ask_sensor_file()
+        if not path:
+            return
+        prefix = path[: -len(SIDECAR_SUFFIX)] if path.endswith(SIDECAR_SUFFIX) else path
+        self.load_sensor_prefix(prefix)
+
+    def load_sensor_prefix(self, prefix: str) -> str | None:
+        """Attach a Movesense recording to the loaded pose, or show it alone."""
+        if self._angles is None or not self._n_frames:
+            return self.open_sensor_recording(prefix)
+        self._set_pose_views_visible(True)
+        sp = self._sensor_plots
+        msg = sp.set_prefix(prefix, self._n_frames, self._fps)
+        sp.region_select = False
+        view = getattr(self, "_joints_view", None)
+        if view is not None:
+            sp.set_pose(*view)
+        sp.set_frame(self._slider.value())
+        self._refresh_sensor_stats()
+        self._redraw_overlay()
+        self._set_status(msg or f"No Movesense data for {Path(prefix).name}")
+        return msg
+
+    def _export_stem(self) -> str:
+        return Path(self._pose3d_path).stem if self._pose3d_path else "pose3d"
 
     def _on_export_full_csv(self) -> None:
         if self._angles is None:
             self._set_status("No data to export.")
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export full angles CSV", "angles.csv", "CSV (*.csv)"
+            self,
+            "Export full angles CSV",
+            self._paths().export_path(f"{self._export_stem()}_angles.csv"),
+            "CSV (*.csv)",
         )
         if not path:
             return
@@ -1428,15 +1467,12 @@ class AnalysisTab(QWidget):
     # Rendering helpers
     # =========================================================================
 
-    def _selected_person(self) -> int:
-        return max(0, self._person_combo.currentIndex())
-
     def _redraw_curves(self) -> None:
         if self._angles is None or self._n_frames == 0:
             for c in self._curves:
                 c.setData([], [])
             return
-        p = self._selected_person()
+        p = 0  # single person
         t_axis = np.arange(self._n_frames, dtype=np.float32) / self._fps
         for k, curve in enumerate(self._curves):
             if not self._angle_checks[k].isChecked():
@@ -1464,7 +1500,7 @@ class AnalysisTab(QWidget):
             for k in range(n):
                 self._fill_table_row(self._full_table, k, ["—"] * 7)
             return
-        p = self._selected_person()
+        p = 0  # single person
         for k in range(n):
             stats = compute_extended_stats(self._angles, k, p, fps=self._fps)
             if stats is None:
@@ -1487,7 +1523,7 @@ class AnalysisTab(QWidget):
             for r in range(len(self._pairs())):
                 self._fill_table_row(self._asym_table, r, ["—"] * 3)
             return
-        p = self._selected_person()
+        p = 0  # single person
         for row_idx, (l_idx, r_idx, _name) in enumerate(self._pairs()):
             l_stats = compute_extended_stats(self._angles, l_idx, p, fps=self._fps)
             r_stats = compute_extended_stats(self._angles, r_idx, p, fps=self._fps)

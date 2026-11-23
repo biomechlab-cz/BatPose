@@ -16,12 +16,11 @@ import time
 from collections import deque
 from concurrent.futures import Future as _Future
 from concurrent.futures import ThreadPoolExecutor as _ThreadPool
-from datetime import datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -41,19 +40,21 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
 from app.capture.preprocess import PreprocessSettings
+from app.capture.recording_paths import auto_prefix, safe_name_part
 
 from .board_widget import BoardConfigWidget
 from .collapsible import CollapsibleSection
+from .drag_grip import DragGrip
 from .intrinsics_widget import IntrinsicsSourceWidget
 from .layout_state import remember_splitter
 from .movesense_panel import MovesensePanel
+from .project_paths import ProjectPaths
 from .viewer3d import COCO17_EDGES, SkeletonViewer3D
 from .workers import CaptureWorker
 
@@ -352,6 +353,7 @@ class CaptureTab(QWidget):
         self._source = None  # the running capture source (applied crop, max fps)
         self._built_rois: tuple = (None, None)  # sensor ROIs the source was built with
         self._pending_setup = False  # waiting for a full-frame frame to open the dialog
+        self._setup_dlg = None  # open crop dialog (gets live frames)
         self._frame_setup_dirty = True  # refresh the readout on the next frame
         self._pose_submitted_offsets = ((0, 0), (0, 0))
         self._pose_calib: dict | None = None  # loaded calibration.yml as dict
@@ -431,10 +433,70 @@ class CaptureTab(QWidget):
         return self._out_edit.text().strip() or "capture"
 
     def set_project_dir(self, path: str) -> None:
+        """Point every default path at the project (recordings, calibration, …)."""
         self._project_dir = path
-        self._out_edit.setText(str(Path(path) / "capture"))
-        self._movesense.set_folder(self._out_edit.text())
-        self._calib_out_edit.setText(str(Path(path) / "calibration.yml"))
+        paths = ProjectPaths(path)
+        self._out_edit.setText(paths.capture)
+        self._movesense.set_folder(paths.capture)
+        self._calib_out_edit.setText(paths.calibration)
+        self._pose_calib_edit.setText(
+            paths.calibration if Path(paths.calibration).is_file() else ""
+        )
+        self._load_subject(paths.subject)
+
+    # -- Subject --------------------------------------------------------------
+
+    def subject(self) -> dict:
+        """Subject name / ID / notes (empty fields left out)."""
+        out = {
+            "name": self._subject_name.text().strip(),
+            "id": self._subject_id.text().strip(),
+            "notes": self._subject_notes.text().strip(),
+        }
+        return {k: v for k, v in out.items() if v}
+
+    def set_subject(self, subject: dict) -> None:
+        self._subject_name.setText(str(subject.get("name", "")))
+        self._subject_id.setText(str(subject.get("id", "")))
+        self._subject_notes.setText(str(subject.get("notes", "")))
+        self._update_prefix_hint()
+
+    def _load_subject(self, path: str) -> None:
+        import json
+
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            data = {}
+        self.set_subject(data if isinstance(data, dict) else {})
+
+    def _save_subject(self) -> None:
+        import json
+
+        self._update_prefix_hint()
+        if not self._project_dir:
+            return
+        try:
+            with open(ProjectPaths(self._project_dir).subject, "w", encoding="utf-8") as fh:
+                json.dump(self.subject(), fh, indent=2)
+        except OSError:
+            pass
+
+    def auto_prefix(self) -> str:
+        """Recording prefix: the typed one, else ``YYYYMMDD_HHMMSS_<subject ID>``."""
+        return self._prefix_edit.text().strip() or auto_prefix(self._subject_id.text())
+
+    def _update_prefix_hint(self) -> None:
+        sid = safe_name_part(self._subject_id.text())
+        self._prefix_edit.setPlaceholderText(
+            f"auto: YYYYMMDD_HHMMSS_{sid}" if sid else "auto: YYYYMMDD_HHMMSS (leave empty)"
+        )
+
+    def _on_out_folder_edited(self) -> None:
+        folder = self._out_edit.text().strip()
+        if folder:
+            self._movesense.set_folder(folder)
 
     def set_preprocess(self, settings: PreprocessSettings) -> None:
         """Receive crop / masks / MediaPipe ROI; a changed crop restarts the stream."""
@@ -681,11 +743,15 @@ class CaptureTab(QWidget):
                 crop_only=True,
                 parent=self,
             )
+            # Live view: _on_frame_ready forwards frames while the dialog runs
+            # (the stream stays full-frame: bypass reason "setup").
+            self._setup_dlg = dlg
             if dlg.exec():
                 new = dlg.result_settings()
                 self._preprocess = new
                 self.preprocess_edited.emit(new)  # saved via the Preprocessing tab
         finally:
+            self._setup_dlg = None
             self._set_auto_bypass("setup", False)  # restart with the (new) crop
 
     def session_state(self) -> dict:
@@ -703,6 +769,7 @@ class CaptureTab(QWidget):
             "gain_db": self._gain_spin.value(),
             "out_folder": self._out_edit.text(),
             "prefix": self._prefix_edit.text(),
+            "subject": self.subject(),
         }
 
     def restore_session(self, state: dict) -> None:
@@ -735,7 +802,13 @@ class CaptureTab(QWidget):
         if gain := state.get("gain_db"):
             self._gain_spin.setValue(gain)
         if out := state.get("out_folder"):
-            self._out_edit.setText(out)
+            # A folder outside the current project would silently send the
+            # recordings elsewhere: keep the project's capture folder then.
+            if not self._project_dir or ProjectPaths(self._project_dir).contains(out):
+                self._out_edit.setText(out)
+                self._movesense.set_folder(out)
+        if not self._project_dir and isinstance(state.get("subject"), dict):
+            self.set_subject(state["subject"])
         # Restore a custom prefix, but treat the legacy "session" default as
         # empty so older sessions adopt the new auto-timestamp naming.
         if (prefix := state.get("prefix")) and prefix != "session":
@@ -915,11 +988,37 @@ class CaptureTab(QWidget):
         flir_layout.addWidget(self._step3)
         ctrl_layout.addWidget(self._flir_area)
 
+        # ── Subject ──────────────────────────────────────────────────
+        subj = CollapsibleSection("Subject", key="capture/subject")
+        subj_form = QFormLayout()
+        subj.body_layout().addLayout(subj_form)
+        self._subject_name = QLineEdit()
+        self._subject_name.setPlaceholderText("name (metadata only, not in file names)")
+        self._subject_id = QLineEdit()
+        self._subject_id.setPlaceholderText("e.g. S012 (added to the file name)")
+        self._subject_notes = QLineEdit()
+        self._subject_notes.setPlaceholderText("optional")
+        for edit in (self._subject_name, self._subject_id, self._subject_notes):
+            edit.editingFinished.connect(self._save_subject)
+        self._subject_id.textChanged.connect(lambda _t: self._update_prefix_hint())
+        subj_form.addRow("Name:", self._subject_name)
+        subj_form.addRow("ID:", self._subject_id)
+        subj_form.addRow("Notes:", self._subject_notes)
+        hint = QLabel(
+            "Stored in each recording's _sync.json and the sensor sidecar; "
+            "the ID is appended to the automatic file prefix."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #888; font-size: 10px;")
+        subj_form.addRow(hint)
+        ctrl_layout.addWidget(subj)
+
         # ── Output ───────────────────────────────────────────────────
         out_group = CollapsibleSection("Recording output", key="capture/output")
         out_form = QFormLayout()
         out_group.body_layout().addLayout(out_form)
         self._out_edit = QLineEdit("capture")
+        self._out_edit.editingFinished.connect(self._on_out_folder_edited)
         btn_out = QPushButton("Browse…")
         btn_out.setFixedWidth(70)
         btn_out.clicked.connect(self._browse_output)
@@ -930,8 +1029,8 @@ class CaptureTab(QWidget):
         self._prefix_edit.setPlaceholderText("auto: YYYYMMDD_HHMMSS (leave empty)")
         self._prefix_edit.setToolTip(
             "Filename prefix for the recorded pair and timestamp sidecar.\n"
-            "Leave empty to auto-name each recording with the start time, e.g.\n"
-            "20260126_143512_left.avi / _right.avi / _timestamps.csv."
+            "Leave empty to auto-name each recording with the start time and the\n"
+            "subject ID, e.g. 20260126_143512_S012_left.avi / _right.avi / _timestamps.csv."
         )
         out_form.addRow("Output folder:", row_out)
         out_form.addRow("File prefix:", self._prefix_edit)
@@ -940,6 +1039,7 @@ class CaptureTab(QWidget):
         # Movesense sensor: onboard log started together with the recording.
         self._movesense = MovesensePanel()
         self._movesense.folder_provider = self._capture_out_folder
+        self._movesense.subject_provider = self.subject
         self._movesense.setTitle("")
         self._movesense.setFlat(True)
         ms_section = CollapsibleSection("Movesense sensor", key="capture/movesense")
@@ -1095,10 +1195,26 @@ class CaptureTab(QWidget):
         main_area.setSizes([460, 1000])
         remember_splitter(main_area, "capture/main")
 
-        # Vertical splitter: camera area above, calibration / pose panels below.
-        self._vsplit = QSplitter(Qt.Orientation.Vertical)
-        self._vsplit.addWidget(main_area)
-        root.addWidget(self._vsplit, 1)
+        # Scrollable column: camera area above, calibration / pose panel below.
+        # The grip between them sets the camera area's height; making it taller
+        # pushes the panel down and the page scrolls (nothing gets squeezed).
+        self._page_scroll = QScrollArea()
+        self._page_scroll.setWidgetResizable(True)
+        self._page_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._content = QWidget()
+        self._content_layout = QVBoxLayout(self._content)
+        self._content_layout.setContentsMargins(0, 0, 0, 0)
+        self._content_layout.setSpacing(0)
+        self._content_layout.addWidget(main_area, 1)
+        self._grip = DragGrip(lambda: self._main_split.height())
+        self._grip.height_dragged.connect(self._set_top_height)
+        self._grip.drag_finished.connect(self._save_top_height)
+        self._grip.setVisible(False)
+        self._content_layout.addWidget(self._grip)
+        self._page_scroll.setWidget(self._content)
+        root.addWidget(self._page_scroll, 1)
+        saved = self._settings().value("capture/top_height", None)
+        self._top_h: int | None = int(saved) if saved not in (None, "") else None
 
         # ── Calibration panel (full width, bottom, hidden by default) ─────
         self._calib_panel = QFrame()
@@ -1339,7 +1455,7 @@ class CaptureTab(QWidget):
         cols.addWidget(cap_col, 1)
         panel_v.addLayout(cols)
 
-        self._vsplit.addWidget(self._calib_panel)
+        self._add_bottom_panel(self._calib_panel)
 
         # ── Live Pose Tracking panel (parallel to calibration panel) ────────
         self._setup_pose_panel(root)
@@ -1399,11 +1515,6 @@ class CaptureTab(QWidget):
         self._pose_backend_combo.addItems(["MediaPipe (CPU)"])
         set_form.addRow("Backend:", self._pose_backend_combo)
 
-        self._pose_num_spin = QSpinBox()
-        self._pose_num_spin.setRange(1, 4)
-        self._pose_num_spin.setValue(1)
-        set_form.addRow("Persons:", self._pose_num_spin)
-
         self._pose_min_conf_spin = QDoubleSpinBox()
         self._pose_min_conf_spin.setRange(0.0, 1.0)
         self._pose_min_conf_spin.setSingleStep(0.05)
@@ -1459,12 +1570,16 @@ class CaptureTab(QWidget):
         self._pose_sensor_btn = QPushButton("▶  Stream sensor")
         self._pose_sensor_btn.setToolTip(
             "Stream the Movesense sensor live (whatever the Onboard / Stream choice)\n"
-            "to check it next to the live pose.  It is saved as a sensor-only\n"
-            "recording (ms_<date>_<time>) when stopped; starting a video recording\n"
-            "saves it and starts the recording's own sensor session."
+            "to check it next to the live pose.  Nothing is saved unless you press\n"
+            "Save… after stopping; starting a video recording stops this check stream\n"
+            "and starts the recording's own sensor session."
         )
         self._pose_sensor_btn.clicked.connect(self._on_pose_sensor_clicked)
         ms_row.addWidget(self._pose_sensor_btn)
+        self._pose_sensor_save_btn = QPushButton("Save…")
+        self._pose_sensor_save_btn.setToolTip("Save the stopped stream (sensor-only recording)")
+        self._pose_sensor_save_btn.clicked.connect(self._on_pose_sensor_save)
+        ms_row.addWidget(self._pose_sensor_save_btn)
         self._pose_sensor_msg = QLabel("")
         self._pose_sensor_msg.setWordWrap(True)
         self._pose_sensor_msg.setStyleSheet("color:#888; font-size: 11px;")
@@ -1472,19 +1587,64 @@ class CaptureTab(QWidget):
         ms_v.addLayout(ms_row)
         from app.gui.sensor_live import SensorLiveView
 
-        self._pose_sensor_view = SensorLiveView(plots=("ecg", "acc", "hr"), min_height=180)
+        self._pose_sensor_view = SensorLiveView(
+            plots=("ecg", "acc", "hr"), min_height=180, legend=True
+        )
         ms_v.addWidget(self._pose_sensor_view, 1)
         cols.addWidget(ms_col, 2)
         self._wire_movesense_live(self._movesense)
 
         panel_v.addLayout(cols)
-        self._vsplit.addWidget(self._pose_panel)
-        self._vsplit.setStretchFactor(0, 1)
-        self._vsplit.setChildrenCollapsible(False)
+        self._add_bottom_panel(self._pose_panel)
 
     # ------------------------------------------------------------------
     # State management
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Page layout: camera area height vs. bottom panels
+    # ------------------------------------------------------------------
+
+    TOP_MIN_H = 240
+
+    def _add_bottom_panel(self, panel: QWidget) -> None:
+        # Natural height: a short window scrolls instead of squeezing the panel.
+        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        panel.installEventFilter(self)
+        self._content_layout.addWidget(panel)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if obj in (getattr(self, "_calib_panel", None), getattr(self, "_pose_panel", None)):
+            if event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+                QTimer.singleShot(0, self._update_page_layout)
+        return super().eventFilter(obj, event)
+
+    def _bottom_panel(self) -> QWidget | None:
+        for panel in (self._calib_panel, self._pose_panel):
+            if not panel.isHidden():
+                return panel
+        return None
+
+    def _update_page_layout(self) -> None:
+        """Camera area gets its set height while a bottom panel is open."""
+        panel = self._bottom_panel()
+        self._grip.setVisible(panel is not None)
+        if panel is None:
+            self._main_split.setMinimumHeight(0)
+            return
+        h = self._top_h
+        if h is None:  # first time: fit the panel in the window if possible
+            avail = self._page_scroll.viewport().height() - self._grip.height()
+            h = avail - panel.sizeHint().height()
+        self._main_split.setMinimumHeight(max(self.TOP_MIN_H, int(h)))
+
+    def _set_top_height(self, h: int) -> None:
+        self._top_h = max(self.TOP_MIN_H, int(h))
+        self._main_split.setMinimumHeight(self._top_h)
+
+    def _save_top_height(self) -> None:
+        if self._top_h is not None:
+            self._settings().setValue("capture/top_height", self._top_h)
 
     def _refresh_state(self) -> None:
         # SDK status
@@ -1612,9 +1772,11 @@ class CaptureTab(QWidget):
             self._refresh_state()
 
     def _browse_output(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Select Output Folder")
+        start = self._out_edit.text().strip() or ProjectPaths(self._project_dir).start_dir("")
+        path = QFileDialog.getExistingDirectory(self, "Select Output Folder", start)
         if path:
             self._out_edit.setText(path)
+            self._movesense.set_folder(path)
 
     def _on_start(self) -> None:
         try:
@@ -1729,7 +1891,7 @@ class CaptureTab(QWidget):
     def _begin_video(self, out_folder: str, prefix: str) -> None:
         out_l = str(Path(out_folder) / f"{prefix}_left.avi")
         out_r = str(Path(out_folder) / f"{prefix}_right.avi")
-        self._worker.begin_recording(out_l, out_r)
+        self._worker.begin_recording(out_l, out_r, subject=self.subject())
         self._is_recording = True
         self._record_btn.setEnabled(True)
         self._record_btn.setChecked(True)
@@ -1743,7 +1905,7 @@ class CaptureTab(QWidget):
             out_folder = self._out_edit.text().strip() or "capture"
             # Default to a start-time stamp so successive recordings don't
             # overwrite each other: YYYYMMDD_HHMMSS_{left,right,timestamps}.
-            prefix = self._prefix_edit.text().strip() or datetime.now().strftime("%Y%m%d_%H%M%S")
+            prefix = self.auto_prefix()
             Path(out_folder).mkdir(parents=True, exist_ok=True)
             if self._movesense.wait_for_sensor():
                 # Start the video only once the sensor confirms it is logging.
@@ -1787,6 +1949,9 @@ class CaptureTab(QWidget):
             self._refresh_pose_wrappers()
             self._on_source_limits_known()
         self._maybe_open_frame_setup(frame)
+        dlg = self._setup_dlg
+        if dlg is not None and self._built_rois == (None, None):  # full-frame stream
+            dlg.update_frames(frame.frame_left, frame.frame_right)
 
         # Feed a pending "Set coordinate system" collection (mode-independent;
         # no-op unless the button was just clicked).
@@ -2331,11 +2496,19 @@ class CaptureTab(QWidget):
         self._pose_sensor_btn.setText("■  Stop sensor stream" if streaming else "▶  Stream sensor")
         # A stream that belongs to a video recording stops with the video.
         self._pose_sensor_btn.setEnabled(own if streaming else not blocker)
+        unsaved = not streaming and ms.has_unsaved_stream()
+        self._pose_sensor_save_btn.setVisible(unsaved)
         if streaming:
             msg = "" if own else "Streaming with the video recording."
+        elif unsaved:
+            msg = "Stream stopped — not saved."
         else:
             msg = blocker or "Live ECG / acceleration / heart rate from the Movesense sensor."
         self._pose_sensor_msg.setText(msg)
+
+    def _on_pose_sensor_save(self) -> None:
+        self._movesense.save_stream()
+        self._refresh_pose_sensor()
 
     def _on_pose_sensor_clicked(self) -> None:
         if self._movesense.live_recorder is not None:
@@ -2394,20 +2567,17 @@ class CaptureTab(QWidget):
         # within the worker thread.  MediaPipe is fast enough on CPU for live use.
         from app.pose2d.mediapipe_backend import MediaPipeBackend  # noqa: PLC0415
 
-        n_poses = int(self._pose_num_spin.value())
         # One VIDEO-mode landmarker per camera.  Confidence is lowered to 0.3:
         # at the default 0.5 the harder camera view often fails to get its
         # initial detection lock and shows no skeleton, while 0.3 lets both
         # cameras lock reliably (measured) without spurious detections.
         conf = 0.3
         self._pose_backend = MediaPipeBackend(
-            num_poses=n_poses,
             running_mode="video",
             min_detection_confidence=conf,
             min_tracking_confidence=conf,
         )
         self._pose_backend_r = MediaPipeBackend(
-            num_poses=n_poses,
             running_mode="video",
             min_detection_confidence=conf,
             min_tracking_confidence=conf,

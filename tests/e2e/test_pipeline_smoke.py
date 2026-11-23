@@ -365,9 +365,8 @@ class TestSmokeRecon3D:
             result = reconstruct3d(calib_path, left_path, right_path, out_path)
 
         assert result == out_path, "Pipeline should succeed despite person count mismatch"
-        assert any("Person count mismatch" in str(w.message) for w in caught), (
-            "Expected a UserWarning about person count mismatch"
-        )
+        # Single-person pipeline: the extra person is dropped silently.
+        assert not any("Person count mismatch" in str(w.message) for w in caught)
 
         d = np.load(out_path, allow_pickle=True)
         joints3d = d["joints3d"]

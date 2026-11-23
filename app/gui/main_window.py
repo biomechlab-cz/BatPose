@@ -20,6 +20,7 @@ from .analysis_tab import AnalysisTab
 from .calib_tab import CalibTab
 from .capture_tab import CaptureTab
 from .preprocess_tab import PreprocessTab
+from .project_paths import ProjectPaths
 from .recon_tab import ReconTab
 from .welcome_dialog import WelcomeDialog
 
@@ -110,6 +111,10 @@ class MainWindow(QMainWindow):
         self._preprocess_tab.set_video_providers(
             recon=self._recon_tab.video_paths, calib=self._calib_tab.video_paths
         )
+        # "Load last recording" looks where the Capture tab records.
+        capture_folder = self._capture_tab._capture_out_folder
+        self._preprocess_tab.capture_folder_provider = capture_folder
+        self._recon_tab.capture_folder_provider = capture_folder
 
         # Wire signals between tabs
         self._calib_tab.calibration_saved.connect(self._recon_tab.set_calibration)
@@ -170,6 +175,7 @@ class MainWindow(QMainWindow):
         self._recon_tab.set_project_dir(path)
         self._capture_tab.set_project_dir(path)
         self._preprocess_tab.set_project_dir(path)
+        self._analysis_tab.set_project_dir(path)
 
     def _load_cached(self, project_dir: str) -> None:
         """Auto-load cached results if present.
@@ -332,6 +338,9 @@ class MainWindow(QMainWindow):
                     "out": rt._out_edit.text(),
                 },
                 "capture": self._capture_tab.session_state(),
+                "preprocess": dict(
+                    zip(("left", "right"), self._preprocess_tab.video_paths(), strict=True)
+                ),
             }
             _SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
             _SESSION_FILE.write_text(json.dumps(session, indent=2))
@@ -346,6 +355,12 @@ class MainWindow(QMainWindow):
             if proj := session.get("project_dir"):
                 if Path(proj).is_dir():
                     self._set_project(proj)
+            paths = ProjectPaths(self._project_dir)
+
+            def in_project(path: str) -> bool:
+                """Restore an output/calibration path only if it is in the project
+                (else the project default set by _set_project stays)."""
+                return not self._project_dir or paths.contains(path)
 
             ct = self._calib_tab
             if calib := session.get("calib", {}):
@@ -353,7 +368,7 @@ class MainWindow(QMainWindow):
                     ct._left_edit.setText(left)
                 if right := calib.get("right"):
                     ct._right_edit.setText(right)
-                if out := calib.get("out"):
+                if (out := calib.get("out")) and in_project(out):
                     ct._out_edit.setText(out)
 
             rt = self._recon_tab
@@ -362,7 +377,7 @@ class MainWindow(QMainWindow):
                     rt._left_edit.setText(left)
                 if right := recon.get("right"):
                     rt._right_edit.setText(right)
-                if calib_path := recon.get("calib"):
+                if (calib_path := recon.get("calib")) and in_project(calib_path):
                     rt._calib_edit.setText(calib_path)
                 if out := recon.get("out"):
                     # Only restore explicit absolute paths.  A bare relative name
@@ -370,11 +385,17 @@ class MainWindow(QMainWindow):
                     # project-folder default was introduced; restoring it would
                     # shadow the correct absolute path that set_project_dir() just
                     # placed in the field.
-                    if Path(out).is_absolute():
+                    if Path(out).is_absolute() and in_project(out):
                         rt._out_edit.setText(out)
 
             if cap := session.get("capture"):
                 self._capture_tab.restore_session(cap)
+            if pre := session.get("preprocess"):
+                left, right = pre.get("left") or None, pre.get("right") or None
+                self._preprocess_tab.load_videos(
+                    left if left and Path(left).is_file() else None,
+                    right if right and Path(right).is_file() else None,
+                )
         except Exception:
             pass  # restore is best-effort
 

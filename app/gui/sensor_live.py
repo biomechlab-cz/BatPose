@@ -29,6 +29,13 @@ WINDOWS = {"5 s": 5.0, "10 s": 10.0, "30 s": 30.0}
 #: (kind, label) of the full view's plots, top to bottom
 _FULL = (("ecg", "ECG (mV)"), ("acc", "Acc (m/s²)"), ("gyro", "|Gyro| (°/s)"), ("hr", "HR (bpm)"))
 _COMPACT = (("acc", "|Acc|"),)
+#: curve names when the view shows legends instead of axis titles
+_LEGEND_NAMES = {
+    "ecg": ("ECG mV",),
+    "acc": ("x", "y", "z", "|acc| m/s²"),
+    "gyro": ("|gyro| °/s",),
+    "hr": ("HR bpm",),
+}
 _XYZ = ((231, 76, 60), (46, 204, 113), (52, 152, 219))
 _GREEN = (46, 204, 113)
 _RED = (231, 76, 60)
@@ -47,8 +54,13 @@ class SensorLiveView(QWidget):
         parent=None,
         plots: tuple[str, ...] | None = None,
         min_height: int | None = None,
+        legend: bool = False,
     ):
-        """*plots* picks a subset of the full view's plots (e.g. ``("acc", "hr")``)."""
+        """*plots* picks a subset of the full view's plots (e.g. ``("acc", "hr")``).
+
+        *legend*: name the curves in a small legend instead of y-axis titles
+        (for short plots, where the axis titles don't fit).
+        """
         super().__init__(parent)
         self._rec: StreamRecorder | None = None
         self._compact = compact
@@ -92,10 +104,15 @@ class SensorLiveView(QWidget):
         self._curves: dict[str, list[pg.PlotDataItem]] = {}
         for row, (key, label) in enumerate(plots):
             plot = self._glw.addPlot(row=row, col=0)
+            if legend and not compact:
+                leg = plot.addLegend(offset=(4, 2), labelTextSize="7pt", verSpacing=-6)
+                leg.setBrush((30, 30, 30, 170))
+                leg.setColumnCount(4 if key == "acc" else 1)
             if not compact:
-                plot.setLabel("left", label)
+                if not legend:
+                    plot.setLabel("left", label)
                 plot.showGrid(x=True, y=True, alpha=0.2)
-            plot.getAxis("left").setWidth(48 if not compact else 30)
+            plot.getAxis("left").setWidth(30 if compact or legend else 48)
             plot.setXRange(-self.window_s, 0, padding=0)
             plot.setMouseEnabled(x=False, y=False)
             plot.setMenuEnabled(False)
@@ -104,13 +121,22 @@ class SensorLiveView(QWidget):
             if compact:
                 plot.hideAxis("bottom")
             self._plots[key] = plot
+            names = _LEGEND_NAMES.get(key, (label,)) if legend else (None,) * 4
             if key == "acc" and not compact:
-                curves = [plot.plot(pen=pg.mkPen(c, width=1)) for c in _XYZ]
-                curves.append(plot.plot(pen=pg.mkPen(_WHITE, width=1.5)))
+                curves = [
+                    plot.plot(pen=pg.mkPen(c, width=1), name=n)
+                    for c, n in zip(_XYZ, names[:3], strict=True)
+                ]
+                curves.append(plot.plot(pen=pg.mkPen(_WHITE, width=1.5), name=names[3]))
             elif key == "hr":
-                curves = [plot.plot(pen=pg.mkPen(_RED, width=1.5), symbol="o", symbolSize=4)]
+                curves = [
+                    plot.plot(
+                        pen=pg.mkPen(_RED, width=1.5), symbol="o", symbolSize=4, name=names[0]
+                    )
+                ]
             else:
-                curves = [plot.plot(pen=pg.mkPen(_WHITE if key == "acc" else _GREEN, width=1))]
+                pen = pg.mkPen(_WHITE if key == "acc" else _GREEN, width=1)
+                curves = [plot.plot(pen=pen, name=names[0])]
             self._curves[key] = curves
         self._timer = QTimer(self)
         self._timer.setInterval(100)

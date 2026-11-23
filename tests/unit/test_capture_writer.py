@@ -236,3 +236,15 @@ class TestGapsStayAligned:
         rows = self._rows(out_l, out_r)
         assert len(rows) == 12 == _frame_count(out_l) == _frame_count(out_r)
         assert all(r["valid_left"] == "0" and r["valid_right"] == "0" for r in rows)
+
+
+def test_sync_summary_records_subject(tmp_path):
+    import json
+
+    worker = CaptureWorker(_FakeSource(5))
+    worker.begin_recording(
+        str(tmp_path / "t_left.avi"), str(tmp_path / "t_right.avi"), subject={"id": "S9"}
+    )
+    worker._run()
+    summary = json.loads((tmp_path / "t_sync.json").read_text())
+    assert summary["subject"] == {"id": "S9"}

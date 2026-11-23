@@ -232,8 +232,8 @@ class TestSessionStateCompleteness:
     def test_backend_combo_default_is_mediapipe(self, recon_tab):
         assert "mediapipe" in recon_tab._backend_combo.currentText().lower()
 
-    def test_max_persons_default_is_1(self, recon_tab):
-        assert recon_tab._num_poses.value() == 1
+    def test_no_persons_option(self, recon_tab):
+        assert not hasattr(recon_tab, "_num_poses")  # single person only
 
 
 # ── Accessibility: keyboard tab order ────────────────────────────────────────

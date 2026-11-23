@@ -41,6 +41,9 @@ IMU_RATES = (13, 26, 52, 104, 208, 416, 833)
 #: (warning carried over from Movesense's own datalogger tool).
 ECG_SAFE_MAX = 200
 IMU_SAFE_MAX = 104
+#: live-stream payload above which packet loss is likely (ECG 250 Hz + IMU6
+#: 52 Hz, ~2.2 kB/s, lost <1 % on Default Firmware 1.0.1)
+STREAM_SAFE_BYTES_S = 4000.0
 #: Seconds to wait for the sensor to come back after the post-stop reboot.
 REBOOT_WAIT_S = 4.0
 
@@ -113,17 +116,32 @@ class LogConfig:
         (``/Meas/ECG/<hz>``, int32 samples) whose payload layout is known."""
         return [p[: -len("/mV")] if p.endswith("/mV") else p for p in self.paths()]
 
-    def warnings(self) -> list[str]:
+    def stream_bytes_per_s(self) -> float:
+        """Rough payload rate of a live stream (ECG int32, IMU 3 x float32 per sensor)."""
+        imu = sum(hz or 0 for hz in (self.acc_hz, self.gyro_hz, self.magn_hz))
+        return 4.0 * (self.ecg_hz or 0) + 12.0 * imu
+
+    def warnings(self, mode: str = "onboard") -> list[str]:
+        """Problems with this configuration.
+
+        The "may drop samples" limits (ECG > 200 Hz, IMU > 104 Hz) are Movesense's
+        own caveat for its onboard datalogger, so they apply to ``"onboard"``.
+        For ``"stream"`` the limit is the Bluetooth link: a high total data rate
+        loses packets (shown in the live chart's stats).
+        """
         out = []
         if self.ecg_hz and self.ecg_hz not in ECG_RATES:
             out.append(f"ECG {self.ecg_hz} Hz is not a supported rate {ECG_RATES}")
-        elif self.ecg_hz and self.ecg_hz > ECG_SAFE_MAX:
+        elif mode == "onboard" and self.ecg_hz and self.ecg_hz > ECG_SAFE_MAX:
             out.append(f"ECG {self.ecg_hz} Hz > {ECG_SAFE_MAX} Hz may drop samples")
         for name, hz in (("Acc", self.acc_hz), ("Gyro", self.gyro_hz), ("Magn", self.magn_hz)):
             if hz and hz not in IMU_RATES:
                 out.append(f"{name} {hz} Hz is not a supported rate {IMU_RATES}")
-            elif hz and hz > IMU_SAFE_MAX:
+            elif mode == "onboard" and hz and hz > IMU_SAFE_MAX:
                 out.append(f"{name} {hz} Hz > {IMU_SAFE_MAX} Hz may drop samples")
+        if mode == "stream" and self.stream_bytes_per_s() > STREAM_SAFE_BYTES_S:
+            kb = self.stream_bytes_per_s() / 1000.0
+            out.append(f"~{kb:.1f} kB/s over Bluetooth: expect packet loss (lower the rates)")
         if not self.paths():
             out.append("no channel selected")
         return out
@@ -157,6 +175,8 @@ class SessionRecord:
     mode: str = "onboard"
     #: True when no video was recorded with this session
     sensor_only: bool = False
+    #: subject metadata from the Capture tab (name / id / notes)
+    subject: dict = field(default_factory=dict)
     version: int = 1
 
     @classmethod
@@ -187,6 +207,7 @@ class MovesenseSession:
         config: LogConfig,
         sensor_only: bool = False,
         mode: str = "onboard",
+        subject: dict | None = None,
         **kw,
     ) -> MovesenseSession:
         rec = SessionRecord(
@@ -196,6 +217,7 @@ class MovesenseSession:
             paths=config.paths() if mode == "onboard" else config.stream_paths(),
             sensor_only=sensor_only,
             mode=mode,
+            subject=dict(subject or {}),
         )
         return cls(sidecar_path(prefix), rec, **kw)
 
@@ -417,9 +439,15 @@ class MovesenseSession:
 
     # ── live streaming ──────────────────────────────────────────────────────
 
-    async def start_stream(self, recorder, dev: MovesenseDevice | None) -> None:
+    async def start_stream(
+        self, recorder, dev: MovesenseDevice | None, persist: bool = True
+    ) -> None:
         """Subscribe the session's paths on a connected *dev*; samples go to *recorder*
-        (:class:`app.movesense.stream.StreamRecorder`)."""
+        (:class:`app.movesense.stream.StreamRecorder`).
+
+        ``persist=False``: nothing is written (no sidecar) until :meth:`save_stream`.
+        """
+        self._persist = persist
         if self.state != State.NEW:
             raise RuntimeError(f"session already {self.state.value}")
         if dev is None or not dev.connected:
@@ -437,7 +465,10 @@ class MovesenseSession:
             await self._unsubscribe_all()
             raise
         self._event(f"streaming started: {', '.join(self.record.paths)}")
-        self._set_state(State.LOGGING)
+        if persist:
+            self._set_state(State.LOGGING)
+        else:
+            self.record.state = State.LOGGING.value
 
     async def _unsubscribe_all(self) -> None:
         dev = getattr(self, "_stream_dev", None)
@@ -447,10 +478,13 @@ class MovesenseSession:
                     await dev.unsubscribe(ref)
         self._refs = []
 
-    async def stop_stream(self):
-        """Unsubscribe (if still connected) and save what was received to the npz."""
-        from app.movesense.data import npz_path, save_npz
+    async def stop_stream(self, save: bool = True):
+        """Unsubscribe (if still connected) and return what was received.
 
+        ``save=True`` writes the sidecar + npz now (state DOWNLOADED).  With
+        ``save=False`` nothing is written: the state becomes STOPPED and the data
+        stays in memory until :meth:`save_stream` (or is discarded).
+        """
         if self.state != State.LOGGING or getattr(self, "_recorder", None) is None:
             raise RuntimeError("no stream running")
         await self._unsubscribe_all()
@@ -466,11 +500,48 @@ class MovesenseSession:
         stats = data.meta.get("stream_stats", {})
         lost = ", ".join(f"{k} {v['lost_pct']:.1f}% lost" for k, v in stats.items())
         self._event(f"streaming stopped ({lost or 'no data'})")
+        self._stream_data = data
+        if save:
+            self.save_stream()
+        else:
+            self.record.state = State.STOPPED.value
+        return data
+
+    @property
+    def unsaved_stream(self) -> bool:
+        """A stopped stream whose data has not been written yet."""
+        return (
+            self.record.mode == "stream"
+            and self.state == State.STOPPED
+            and getattr(self, "_stream_data", None) is not None
+        )
+
+    def save_stream(self, prefix: str | None = None) -> str:
+        """Write a stopped stream (sidecar, npz, raw dump if kept); returns the npz.
+
+        *prefix* (folder + name) saves it under another name.
+        """
+        from app.movesense.data import npz_path, save_npz
+
+        data = getattr(self, "_stream_data", None)
+        if data is None:
+            raise RuntimeError("no stream data to save")
+        if prefix:
+            new = os.path.abspath(sidecar_path(prefix))
+            os.makedirs(os.path.dirname(new), exist_ok=True)
+            self.sidecar = new
+            self.record.prefix = os.path.basename(prefix)
+        base = os.path.join(self.folder, self.record.prefix)
+        rec = getattr(self, "_recorder", None)
+        if rec is not None and rec.raw_path is None and getattr(rec, "_raw_mem", None):
+            rec.write_raw(f"{base}_movesense_stream_raw.bin")
         self._set_state(State.DOWNLOADED)
         # after the sidecar, so the npz is never older than it
-        save_npz(npz_path(os.path.join(self.folder, self.record.prefix)), data)
+        path = npz_path(base)
+        save_npz(path, data)
         self._recorder = None
-        return data
+        self._stream_data = None
+        return path
 
     @classmethod
     async def download_existing(

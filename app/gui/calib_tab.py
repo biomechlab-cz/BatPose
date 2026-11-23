@@ -36,6 +36,7 @@ from .board_widget import BoardConfigWidget
 from .error_dialog import show_worker_error
 from .intrinsics_widget import IntrinsicsSourceWidget
 from .layout_state import remember_splitter
+from .project_paths import ProjectPaths
 from .workers import CalibWorker, OriginWorker
 
 
@@ -375,8 +376,9 @@ class CalibTab(QWidget):
             self._run_btn.setToolTip(f"Still needed: {', '.join(missing)}")
 
     def _browse_video(self, edit: QLineEdit) -> None:
+        start = ProjectPaths(self._project_dir).start_dir("capture")
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Video", "", "Videos (*.mp4 *.avi *.mov *.mkv *.wmv);;All (*)"
+            self, "Select Video", start, "Videos (*.mp4 *.avi *.mov *.mkv *.wmv);;All (*)"
         )
         if path:
             edit.setText(path)

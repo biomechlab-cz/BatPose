@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSlider,
-    QSpinBox,
     QSplitter,
     QStyle,
     QTextEdit,
@@ -33,10 +32,12 @@ from PySide6.QtWidgets import (
 )
 
 from app.capture.preprocess import PreprocessSettings
+from app.capture.recording_paths import find_last_recording, sibling_video_path
 
 from .error_dialog import show_worker_error
 from .layout_state import remember_splitter
 from .pose2d_preview import Pose2DPreview, PoseViewsRow, derive_pose2d_paths
+from .project_paths import ProjectPaths
 from .sensor_plots import SensorPlotsWidget
 from .viewer3d import SkeletonViewer3D
 from .workers import Pose2DWorker, Recon3DWorker
@@ -73,6 +74,8 @@ class ReconTab(QWidget):
         super().__init__(parent)
         self._worker: QWidget | None = None
         self._project_dir: str | None = None
+        #: returns the Capture tab's output folder (for Load Last Recording)
+        self.capture_folder_provider = None
         self._pose3d_path: str | None = None
         self._pose2d_left_path: str | None = None
         self._pose2d_right_path: str | None = None
@@ -115,10 +118,10 @@ class ReconTab(QWidget):
         self._project_dir = path
         # Update default paths
         d = Path(path)
-        if not self._calib_edit.text():
-            calib = d / "calibration.yml"
-            if calib.exists():
-                self._calib_edit.setText(str(calib))
+        # Every project-derived path follows the project (no leftovers from the
+        # previous one).
+        calib = d / "calibration.yml"
+        self._calib_edit.setText(str(calib) if calib.exists() else "")
         # Default the output path inside the project folder.  When videos are
         # already known this derives a recording-matched name (<stamp>.npz);
         # otherwise it falls back to <project>/pose3d.npz until videos load.
@@ -129,10 +132,8 @@ class ReconTab(QWidget):
         # extraction has been run, or after replacing a recording).
         p2d_l = d / "pose2d_left.npz"
         p2d_r = d / "pose2d_right.npz"
-        if p2d_l.exists() and not self._pose2d_left_path:
-            self._pose2d_left_path = str(p2d_l)
-        if p2d_r.exists() and not self._pose2d_right_path:
-            self._pose2d_right_path = str(p2d_r)
+        self._pose2d_left_path = str(p2d_l) if p2d_l.exists() else None
+        self._pose2d_right_path = str(p2d_r) if p2d_r.exists() else None
 
         # Auto-load the reconstruction that MATCHES the loaded videos so the user
         # can view results without re-running.  Must NOT load a hardcoded
@@ -314,19 +315,6 @@ class ReconTab(QWidget):
         self._backend_combo = QComboBox()
         self._backend_combo.addItems(["MediaPipe (default)", "RTMPose (optional)"])
         oform.addRow("Pose backend:", self._backend_combo)
-
-        self._num_poses = QSpinBox()
-        self._num_poses.setRange(1, 6)
-        self._num_poses.setValue(1)
-        self._num_poses.setToolTip(
-            "Maximum people detected per frame.\n\n"
-            "CAUTION with more than 1: there is no cross-view identity matching — "
-            "person slot N in the left view is paired with slot N in the right view "
-            "purely by detection order. Reliable for a single person; when several "
-            "people overlap or cross, identities can swap and the wrong bodies get "
-            "triangulated."
-        )
-        oform.addRow("Max persons:", self._num_poses)
 
         self._min_conf = QDoubleSpinBox()
         self._min_conf.setRange(0.0, 1.0)
@@ -630,7 +618,10 @@ class ReconTab(QWidget):
 
     def _browse_video(self, edit: QLineEdit) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Video", "", "Videos (*.mp4 *.avi *.mov *.mkv);;All (*)"
+            self,
+            "Select Video",
+            self._dialog_dir("capture"),
+            "Videos (*.mp4 *.avi *.mov *.mkv);;All (*)",
         )
         if path:
             edit.setText(path)
@@ -639,23 +630,8 @@ class ReconTab(QWidget):
 
     @staticmethod
     def _sibling_video_path(path: str, from_side: str, to_side: str) -> str | None:
-        """Return the matching stereo-pair video, or None.
-
-        Replaces the first ``_<from_side>`` token in the filename with
-        ``_<to_side>`` (e.g. ``…_left.avi`` → ``…_right.avi``) and returns the
-        path only if that sibling actually exists on disk.  Case-insensitive on
-        the side token so ``_LEFT``/``_Left`` work too.
-        """
-        p = Path(path)
-        name = p.name
-        lower = name.lower()
-        token = f"_{from_side}"
-        idx = lower.find(token)
-        if idx == -1:
-            return None
-        sib_name = name[:idx] + f"_{to_side}" + name[idx + len(token) :]
-        sib = p.with_name(sib_name)
-        return str(sib) if sib.is_file() else None
+        """The matching stereo-pair video, or None (see ``sibling_video_path``)."""
+        return sibling_video_path(path, from_side, to_side)
 
     def _auto_select_sibling(self, edit: QLineEdit, path: str) -> None:
         """After a video is picked, offer to set the matching stereo-pair video.
@@ -719,29 +695,26 @@ class ReconTab(QWidget):
         if left and right:
             self.refresh_sensor_data()  # a recording's sensor data shows without pose3d
 
-    def _find_last_recording(self) -> tuple[str, str] | None:
-        """Return (left, right) paths of the most recent recording pair, or None.
+    def _dialog_dir(self, kind: str) -> str:
+        """Start folder for file dialogs: the project's capture folder / root."""
+        if kind == "capture" and self.capture_folder_provider is not None:
+            folder = self.capture_folder_provider()
+            if folder and Path(folder).is_dir():
+                return folder
+        return ProjectPaths(self._project_dir).start_dir(kind)
 
-        Recordings are written to ``<project>/capture/`` with start-time-stamped
-        names ``YYYYMMDD_HHMMSS_{left,right}.avi`` (see ADR-007).  We scan for
-        ``*_left.avi`` files, newest first by modification time, and return the
-        first one that has a matching ``*_right.avi`` sibling.
+    def _find_last_recording(self) -> tuple[str, str] | None:
+        """(left, right) of the newest recording in the capture folder, or None.
+
+        The folder is the Capture tab's output folder (``capture_folder_provider``),
+        else ``<project>/capture``.
         """
-        if not self._project_dir:
-            return None
-        capture_dir = Path(self._project_dir) / "capture"
-        if not capture_dir.is_dir():
-            return None
-        left_videos = sorted(
-            capture_dir.glob("*_left.avi"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for left in left_videos:
-            right = left.with_name(left.name[: -len("_left.avi")] + "_right.avi")
-            if right.is_file():
-                return str(left), str(right)
-        return None
+        folder = None
+        if self.capture_folder_provider is not None:
+            folder = self.capture_folder_provider()
+        if not folder and self._project_dir:
+            folder = ProjectPaths(self._project_dir).capture
+        return find_last_recording(folder)
 
     def _refresh_last_recording_btn(self) -> None:
         """Enable the Load-Last button only when a recording pair is available."""
@@ -772,7 +745,9 @@ class ReconTab(QWidget):
         self._autoload_matching_pose3d(clear_if_missing=True)
 
     def _browse_calib(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Select Calibration", "", "YAML (*.yml *.yaml)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Calibration", self._dialog_dir(""), "YAML (*.yml *.yaml)"
+        )
         if path:
             self._calib_edit.setText(path)
 
@@ -1020,7 +995,6 @@ class ReconTab(QWidget):
             out_left=out_left,
             out_right=out_right,
             backend_name=backend_name,
-            num_poses=self._num_poses.value(),
             preprocess_left=pre_l,
             preprocess_right=pre_r,
         )
@@ -1153,7 +1127,9 @@ class ReconTab(QWidget):
     # ------------------------------------------------------------------
 
     def _on_load(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Load pose3d", "", "NumPy (*.npz)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load pose3d", self._dialog_dir(""), "NumPy (*.npz)"
+        )
         if path:
             self._load_pose3d(path)
 
@@ -1344,7 +1320,13 @@ class ReconTab(QWidget):
             self._log_msg("No pose3d data loaded.")
             return
 
-        path, _ = QFileDialog.getSaveFileName(self, "Export CSV", "", "CSV (*.csv)")
+        stem = Path(self._out_edit.text().strip() or "pose3d").stem
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export CSV",
+            ProjectPaths(self._project_dir).export_path(f"{stem}_joints.csv"),
+            "CSV (*.csv)",
+        )
         if not path:
             return
 

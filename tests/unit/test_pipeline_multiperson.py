@@ -1,9 +1,8 @@
-"""Multi-person reconstruction warns about slot-order pairing (no ID matching)."""
+"""Reconstruction is single-person: older multi-person pose files keep person 0."""
 
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from app.calib.stereo import save_calibration
 from app.recon3d.pipeline import reconstruct3d
@@ -48,10 +47,17 @@ def _write_inputs(tmp_path, persons: int):
     return calib, left, right
 
 
-def test_multi_person_emits_pairing_warning(tmp_path):
+def test_multi_person_file_keeps_first_person(tmp_path):
+    import warnings
+
     calib, left, right = _write_inputs(tmp_path, persons=2)
-    with pytest.warns(UserWarning, match="paired by detection ORDER"):
-        reconstruct3d(calib, left, right, str(tmp_path / "pose3d.npz"))
+    out = str(tmp_path / "pose3d.npz")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no pairing / mismatch warnings any more
+        reconstruct3d(calib, left, right, out)
+    d = np.load(out, allow_pickle=True)
+    assert d["joints3d"].shape[1] == 1
+    np.testing.assert_allclose(d["joints3d"][0, 0, 0], [0.1, 0.2, 2.0], atol=1e-3)
 
 
 def test_single_person_stays_silent(tmp_path):

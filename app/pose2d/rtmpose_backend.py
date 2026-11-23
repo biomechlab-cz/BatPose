@@ -57,8 +57,8 @@ class RTMPoseBackend(PoseBackend):
             frame_bgr: uint8 BGR [H, W, 3]
 
         Returns:
-            keypoints: float32 [P, 17, 2]
-            conf:      float32 [P, 17]
+            keypoints: float32 [1, 17, 2] (the most confident person)
+            conf:      float32 [1, 17]
         """
         keypoints, scores = self._body(frame_bgr)
 
@@ -76,7 +76,15 @@ class RTMPoseBackend(PoseBackend):
             kps = kps[np.newaxis]
             conf = conf[np.newaxis]
 
-        return kps, conf
+        return keep_most_confident(kps, conf)
 
     def close(self) -> None:
         pass  # rtmlib handles cleanup internally
+
+
+def keep_most_confident(kps: np.ndarray, conf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Single-person output: the person with the highest mean keypoint confidence."""
+    if kps.shape[0] <= 1:
+        return kps, conf
+    best = int(np.argmax(conf.mean(axis=1)))
+    return kps[best : best + 1], conf[best : best + 1]

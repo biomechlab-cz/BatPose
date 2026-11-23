@@ -25,8 +25,12 @@ DataLogger (as shipped for the Movesense Flash datalogger tools).
    advertising sensors (5 s; strongest first) and pick one. A sensor that is
    asleep or connected to a phone app does not advertise. Choose channels and rates —
    defaults: ECG 250 Hz (mV), accelerometer + gyroscope 52 Hz, HR + RR. Rates come
-   from a dropdown or can be typed; unsupported or risky rates show a warning
-   (Movesense warns that ECG > 200 Hz / IMU > 104 Hz may drop samples).
+   from a dropdown or can be typed; unsupported or risky rates show a warning.
+   In **Onboard log** mode that is Movesense's datalogger caveat (ECG > 200 Hz /
+   IMU > 104 Hz may drop samples). In **Stream** mode the limit is the Bluetooth
+   link instead: a warning appears above ~4 kB/s of payload (ECG 250 Hz + IMU6
+   52 Hz is ~2.2 kB/s and lost < 1 % in our test); the live chart shows the actual
+   packet loss.
 2. Optional: **Connect** first, so the log starts instantly with the video
    (otherwise BatPose connects when recording starts, which takes a few seconds).
    Erase the sensor memory if it holds old logs.
@@ -38,7 +42,9 @@ DataLogger (as shipped for the Movesense Flash datalogger tools).
    The sensor state (starting / ● logging / stopped / NOT recording) shows next
    to the video's ● REC and in the Movesense section title.
 4. The subject may walk away; the sensor keeps logging. Stopping the video does
-   not stop the sensor.
+   not stop the sensor, unless **Stop the sensor log when the video stops** is
+   ticked (the sensor must then be in range; if it cannot be reached it keeps
+   logging and the panel says so). Download stays a separate step.
 5. When the subject is back, press **Stop sensor log**: BatPose reconnects,
    reads the sensor clock (drift) and stops the log. The log stays on the sensor.
 6. **Download…** asks where to save it. The default is the video's folder and
@@ -78,17 +84,23 @@ needed). **Start sensor stream** (or Start Recording with video) opens a
 resizable **Movesense live** window charting the last 5 / 10 / 30 s (ECG, acc
 x/y/z + |acc|, |gyro|, HR) with per-channel rate and packet loss. The panel keeps
 a one-line status, an |acc| sparkline and **Chart…** to reopen a closed window.
-What arrives is saved to `<prefix>_movesense.npz`, plus a raw dump of every
-notification, `<prefix>_movesense_stream_raw.bin`. **Stop stream** ends it; a
-video stream stops with the video; a lost link stops it and keeps the data. The
-sensor must stay in range; at high rates, expect losses.
+A stream started **with a video recording** is saved with it, to
+`<prefix>_movesense.npz` plus a raw dump of every notification,
+`<prefix>_movesense_stream_raw.bin`, and stops with the video. A **sensor-only**
+stream (Start sensor stream, or the Live Pose panel) is kept in memory only:
+after **Stop stream** the panel says "not saved" and **Save stream…** writes it
+(name of your choice, default `ms_<date>_<time>_<ID>`). Starting a new stream,
+or a video recording's sensor session, discards an unsaved one; closing BatPose
+asks. A lost link stops the stream and keeps the received data. The sensor must
+stay in range; at high rates, expect losses.
 
 **Live Pose panel → Movesense live.** **Stream sensor** streams the sensor next
 to the live pose (ECG, acc, HR charted inline, no separate window). This works
-whichever of Onboard / Stream is selected. It is a sensor-only stream recording
-(`ms_<date>_<time>`), saved when stopped. When Start Recording starts the
-recording's own sensor session, this stream is saved first. While the Live Pose
-panel is open, any stream is shown there instead of popping up the chart window.
+whichever of Onboard / Stream is selected. It is a sensor-only stream, not saved
+unless you press **Save…** after stopping. When Start Recording starts the
+recording's own sensor session, this check stream is stopped (not saved). The
+plots carry small legends instead of axis titles. While the Live Pose panel is
+open, any stream is shown there instead of popping up the chart window.
 
 Streamed samples are timed by the sensor timestamps, mapped to the host clock
 through the earliest packet arrivals. Payload layouts for raw ECG and IMU9
@@ -96,6 +108,16 @@ follow Movesense's GSP sample client. The layouts for Acc, Gyro, IMU6, ECG mV
 and HR are inferred and still need confirming on a real sensor:
 `scripts/movesense_check.py stream` prints decoded values and decode errors.
 Streaming ECG uses the raw path `/Meas/ECG/<hz>` (scaled to mV).
+
+### Sensor data in the Analysis tab
+
+- A recording's sensor data loads by itself with its pose (same prefix as the
+  videos), under the angle chart and as overlays on it.
+- **Load sensor data…** (next to Load pose3d.npz…) opens any `*_movesense.json`:
+  with a pose loaded it is attached to it; without one the sensor recording is
+  shown on its own (Sensor stats tab).
+- **File → Open sensor recording…** does the same for both the Reconstruction and
+  the Analysis tab.
 
 ## Files (next to the videos)
 

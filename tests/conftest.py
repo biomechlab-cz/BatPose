@@ -42,6 +42,8 @@ def _suppress_modal_dialogs():
         patch("app.gui.recon_tab.show_worker_error"),
         patch("app.gui.recon_tab.QMessageBox.question", return_value=0x4000),  # Yes
         patch("app.gui.calib_tab.QMessageBox.warning"),
+        # "Save the sensor stream?" at panel shutdown → No
+        patch("app.gui.movesense_panel.QMessageBox.question", return_value=0x10000),
         patch("app.gui.main_window.WelcomeDialog", return_value=mock_dlg),
     ):
         yield

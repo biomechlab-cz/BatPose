@@ -6,6 +6,7 @@ rectangle is drawn in full-sensor pixels — the coordinate system calibrations 
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 
 import numpy as np
@@ -83,7 +84,18 @@ class FrameSetupDialog(QDialog):
             "taller crop on the secondary may not keep up with the primary's frame rate."
         )
         self._same_height.toggled.connect(self._on_same_height_toggled)
-        root.addWidget(self._same_height)
+        opts = QHBoxLayout()
+        opts.addWidget(self._same_height)
+        self._live_check = QCheckBox("Live view")
+        self._live_check.setChecked(True)
+        self._live_check.setToolTip(
+            "Show the cameras live while you edit (full sensor).  Untick to freeze\n"
+            "the current frame."
+        )
+        opts.addWidget(self._live_check)
+        opts.addStretch()
+        root.addLayout(opts)
+        self._last_update = 0.0
         self._warning = QLabel("")
         self._warning.setWordWrap(True)
         self._warning.setStyleSheet("color: #e67e22;")
@@ -96,6 +108,25 @@ class FrameSetupDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
         self._update_warning()
+
+    # ── Live frames ──────────────────────────────────────────────────
+
+    #: live view refresh limit (each frame is a full-sensor image per camera)
+    LIVE_INTERVAL_S = 0.12
+
+    def update_frames(self, frame_left: np.ndarray, frame_right: np.ndarray) -> bool:
+        """Show new full-sensor frames (live view); False when skipped."""
+        if not self._live_check.isChecked():
+            return False
+        now = time.monotonic()
+        if now - self._last_update < self.LIVE_INTERVAL_S:
+            return False
+        self._last_update = now
+        if frame_left is not None:
+            self._left.update_frame(frame_left)
+        if frame_right is not None:
+            self._right.update_frame(frame_right)
+        return True
 
     # ── Behaviour ────────────────────────────────────────────────────
 
