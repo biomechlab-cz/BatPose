@@ -222,7 +222,7 @@ class Pose2DWorker(_BaseWorker):
         import threading
         from concurrent.futures import ThreadPoolExecutor
 
-        from app.capture.preprocess import to_full_sensor
+        from app.capture.preprocess import describe_pose_input, to_full_sensor, translated
         from app.capture.sync_log import (
             invalid_frames,
             load_recording_info,
@@ -258,6 +258,10 @@ class Pose2DWorker(_BaseWorker):
                 self.progress.emit(0, f"[{label.upper()}] no recording info (_sync.json) found")
             if crop is not None and preprocess is not None:
                 preprocess = preprocess.shifted(-crop[0], -crop[1], crop[2], crop[3])
+            info, warning = describe_pose_input(self._preprocess[label], preprocess, crop)
+            self.progress.emit(0, f"[{label.upper()}] {info}")
+            if warning:
+                self.progress.emit(0, f"[{label.upper()}] WARNING: {warning}")
             backend = wrap_backend(self._make_backend(), preprocess)
             try:
                 _last_milestone: list[int] = [-1]  # per-camera milestone tracker
@@ -285,8 +289,11 @@ class Pose2DWorker(_BaseWorker):
                 )
                 if not self._cancelled:
                     if preprocess is not None and not preprocess.is_noop:
-                        # recorded in full-sensor coords (as configured)
-                        meta["preprocess"] = preprocess_meta(self._preprocess[label])
+                        # what MediaPipe actually got, in full-sensor coords
+                        used = preprocess
+                        if crop is not None:
+                            used = translated(preprocess, crop[0], crop[1])
+                        meta["preprocess"] = preprocess_meta(used)
                     if crop is not None:
                         kps = to_full_sensor(kps, conf, (crop[0], crop[1]))
                         meta["sensor_roi"] = list(crop)

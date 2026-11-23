@@ -7,6 +7,7 @@ Layout (kept compatible with existing projects)::
         calibration.yml     stereo calibration (+ world frame)
         preprocess.json     masks / MediaPipe ROI
         subject.json        Subject section (name / ID / notes)
+        placement.yml       saved camera placement (camera placement guide)
         pose2d_*.npz, <recording>.npz   reconstruction results
         exports/            CSV exports
 
@@ -41,6 +42,10 @@ class ProjectPaths:
     @property
     def subject(self) -> str:
         return self._join("subject.json")
+
+    @property
+    def placement(self) -> str:
+        return self._join("placement.yml")
 
     @property
     def exports(self) -> str:

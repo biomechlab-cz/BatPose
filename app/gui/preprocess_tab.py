@@ -63,22 +63,60 @@ VideoProvider = Callable[[], tuple[str, str]]
 
 
 class _TestPoseWorker(_BaseWorker):
-    """Run MediaPipe once on a single frame through the masks + ROI wrapper."""
+    """Run MediaPipe once on a frame exactly as reconstruction does, and once on the
+    full frame for comparison.
 
-    def __init__(self, frame_bgr: np.ndarray, config: CameraPreprocess, parent=None):
+    *frame_bgr* is the frame as recorded (cropped when the camera was cropped) and
+    *config* the masks / ROI in that frame's pixels; *offset* (x, y) maps results back
+    to full-sensor pixels for drawing.  Returns ``{"roi": (kps, conf), "full": (kps,
+    conf)}``; "full" is None when *config* does nothing (same input twice).
+    """
+
+    def __init__(
+        self,
+        frame_bgr: np.ndarray,
+        config: CameraPreprocess,
+        offset: tuple[int, int] = (0, 0),
+        parent=None,
+        backend_factory=None,
+    ):
         super().__init__(parent)
         self._frame = frame_bgr
         self._config = config
+        self._offset = offset
+        self._factory = backend_factory
+
+    def _make_backend(self):
+        if self._factory is not None:
+            return self._factory()
+        from app.pose2d.mediapipe_backend import MediaPipeBackend
+
+        return MediaPipeBackend(running_mode="image")
 
     def _run(self):
-        from app.pose2d.mediapipe_backend import MediaPipeBackend
+        from app.capture.preprocess import to_full_sensor
         from app.pose2d.roi import wrap_backend
 
-        backend = wrap_backend(MediaPipeBackend(running_mode="image"), self._config)
+        inner = self._make_backend()
         try:
-            return backend.detect(self._frame)
+            out = {}
+            kps, conf = wrap_backend(inner, self._config).detect(self._frame)
+            out["roi"] = (to_full_sensor(kps, conf, self._offset), conf)
+            out["full"] = None
+            if not self._config.is_noop:
+                kps, conf = inner.detect(self._frame)
+                out["full"] = (to_full_sensor(kps, conf, self._offset), conf)
+            return out
         finally:
-            backend.close()
+            inner.close()
+
+
+def pose_summary(conf: np.ndarray, thresh: float = 0.5) -> tuple[int, float]:
+    """(joints with conf > *thresh*, mean conf) of person 0; (0, 0.0) when nobody."""
+    c = np.asarray(conf, np.float32)
+    if c.ndim != 2 or not c.shape[0] or not np.any(c[0] > 0):
+        return 0, 0.0
+    return int(np.sum(c[0] > thresh)), float(np.mean(c[0]))
 
 
 class _CameraPanel(QWidget):
@@ -102,7 +140,10 @@ class _CameraPanel(QWidget):
         self._video_sensor: tuple[int, int] | None = None
         self._cap: cv2.VideoCapture | None = None
         self._video_path = ""
-        self._frame: np.ndarray | None = None  # current BGR frame
+        self._frame: np.ndarray | None = None  # current BGR frame (full-sensor canvas)
+        self._raw_frame: np.ndarray | None = None  # the frame as recorded (maybe cropped)
+        #: () -> (masks_for_pose, roi_for_pose): the tab's "→ MediaPipe" flags
+        self.pose_flags_provider: Callable[[], tuple[bool, bool]] = lambda: (True, True)
         self._config = CameraPreprocess()
         self._mask_rois: list[pg.RectROI] = []
         self._roi_item: pg.ROI | None = None
@@ -298,6 +339,7 @@ class _CameraPanel(QWidget):
         self._cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ok, frame = self._cap.read()
         if ok:
+            self._raw_frame = frame
             frame = self._on_sensor_canvas(frame)
             self._frame = frame
             self._pose = None
@@ -649,22 +691,48 @@ class _CameraPanel(QWidget):
         if self._frame is None or self._test_worker is not None:
             return
         self._test_label.setText("Running MediaPipe…")
-        worker = _TestPoseWorker(self._frame.copy(), self._config, parent=self)
+        frame, config, offset = self.pose_test_input()
+        worker = _TestPoseWorker(frame.copy(), config, offset, parent=self)
         worker.finished.connect(self._on_test_done)
         worker.error.connect(self._on_test_error)
         self._test_worker = worker
         self._update_buttons()
         worker.start()
 
+    def pose_test_input(self) -> tuple[np.ndarray, CameraPreprocess, tuple[int, int]]:
+        """(frame, masks/ROI config in that frame's pixels, offset to sensor pixels):
+        the same input reconstruction gives MediaPipe for this frame."""
+        masks_on, roi_on = self.pose_flags_provider()
+        cfg = CameraPreprocess(
+            masks=self._config.masks if masks_on else (),
+            roi=self._config.roi if roi_on else None,
+        )
+        if self._video_crop is not None and self._raw_frame is not None:
+            x, y, _w, _h = self._video_crop
+            fh, fw = self._raw_frame.shape[:2]
+            return self._raw_frame, cfg.shifted(-x, -y, fw, fh), (x, y)
+        return self._frame, cfg, (0, 0)
+
     def _on_test_done(self, result) -> None:
         self._test_worker = None
         if result is not None:
-            kps, conf = result
-            n = int(np.sum(conf.max(axis=1) > 0.3)) if conf.size else 0
+            kps, conf = result["roi"]
             self._pose = (kps, conf)
-            self._test_label.setText(f"{n} person(s) detected")
+            self._test_label.setText(self.test_summary(result))
         self._update_buttons()
         self._render()
+
+    @staticmethod
+    def test_summary(result: dict) -> str:
+        n, mean = pose_summary(result["roi"][1])
+        if result.get("full") is None:
+            if n == 0:
+                return "No person detected (no masks / ROI applied)"
+            return f"No masks / ROI applied: {n}/17 joints, mean conf {mean:.2f}"
+        nf, meanf = pose_summary(result["full"][1])
+        roi = f"{n}/17 joints, mean conf {mean:.2f}" if n or mean else "nobody"
+        full = f"{nf}/17, {meanf:.2f}" if nf or meanf else "nobody"
+        return f"With masks/ROI: {roi}  ·  full frame: {full}"
 
     def _on_test_error(self, msg: str) -> None:
         self._test_worker = None
@@ -742,6 +810,11 @@ class PreprocessTab(QWidget):
             apply_row.addWidget(cb)
         apply_row.addStretch()
         root.addWidget(apply_group)
+        for panel in (self._left, self._right):
+            panel.pose_flags_provider = lambda: (
+                self._masks_pose_check.isChecked(),
+                self._roi_pose_check.isChecked(),
+            )
 
         self._status = QLabel("No project open — settings are not saved.")
         root.addWidget(self._status)

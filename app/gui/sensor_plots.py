@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.movesense import data as msdata
+from app.movesense.stats import channel_series, sample_at
 
 _PLOTS = (
     ("ecg", "ECG", "mV"),
@@ -153,10 +154,12 @@ class SensorPlotsWidget(QWidget):
         self._shift_check = QCheckBox("Drag to shift")
         self._shift_check.setToolTip("Left-drag on the plots moves the sensor data in time")
         sync.addWidget(self._shift_check)
-        self._pose_check = QCheckBox("Pose overlay")
+        self._pose_check = QCheckBox("Pose vertical acc")
         self._pose_check.setToolTip(
-            "Overlay the torso's vertical acceleration from the 3D pose on the Acc plot\n"
-            "(a visual aid for lining the two up)."
+            "Draw the vertical acceleration of the torso centre (shoulders + hips),\n"
+            "computed from the 3D pose, on the Acc plot (yellow dashed line).\n"
+            "Line it up with the sensor's acceleration to check or adjust the\n"
+            "sensor offset."
         )
         self._pose_check.toggled.connect(lambda _c: self._redraw())
         sync.addWidget(self._pose_check)
@@ -305,6 +308,18 @@ class SensorPlotsWidget(QWidget):
         self._offset_spin.setValue(ms)
         self._offset_spin.blockSignals(False)
         self._redraw()
+
+    def values_at_frames(self, kind: str, n_frames: int) -> np.ndarray | None:
+        """Channel *kind* (as plotted: HR, |acc|, |gyro|, ECG) at each video frame.
+
+        Uses the current offset; NaN where the sensor has no data (before / after
+        the log, lost packets).  None when the channel is absent or there is no
+        video time axis (sensor-only view).
+        """
+        if self._data is None or kind not in self._data.streams or self._sensor_only:
+            return None
+        xq = np.array([self.frame_x(i) for i in range(n_frames)], np.float64)
+        return sample_at(self._x_of(kind), channel_series(self._data.streams[kind]), xq)
 
     def stream_x(self, kind: str) -> np.ndarray | None:
         """x (seconds, offset applied) of every sample of *kind*, or None."""

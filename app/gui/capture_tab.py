@@ -54,9 +54,22 @@ from .drag_grip import DragGrip
 from .intrinsics_widget import IntrinsicsSourceWidget
 from .layout_state import remember_splitter
 from .movesense_panel import MovesensePanel
+from .placement_panel import PlacementPanel
 from .project_paths import ProjectPaths
 from .viewer3d import COCO17_EDGES, SkeletonViewer3D
 from .workers import CaptureWorker
+
+# Checked toggle buttons: a flat colour instead of Fusion's sunken look.
+_RECORD_BTN_QSS = (
+    "QPushButton:checked { background: #c62828; color: white; font-weight: bold;"
+    " border: 1px solid #8e0000; border-radius: 3px; padding: 4px; }"
+    "QPushButton:checked:hover { background: #d84343; }"
+)
+_MODE_BTN_QSS = (
+    "QPushButton:checked { background: #1e5a8c; color: white;"
+    " border: 1px solid #4fa3e0; border-radius: 3px; padding: 4px; }"
+    "QPushButton:checked:hover { background: #2a6ea6; }"
+)
 
 
 class _ClickableLabel(QLabel):
@@ -443,6 +456,7 @@ class CaptureTab(QWidget):
             paths.calibration if Path(paths.calibration).is_file() else ""
         )
         self._load_subject(paths.subject)
+        self._placement_panel.set_project_dir(path)
 
     # -- Subject --------------------------------------------------------------
 
@@ -1063,10 +1077,11 @@ class CaptureTab(QWidget):
         )
         self._frame_setup_btn.clicked.connect(self._on_edit_frame_setup)
         frame_v.addWidget(self._frame_setup_btn)
-        self._bypass_check = QCheckBox("Full frame (bypass crop && masks)")
+        self._bypass_check = QCheckBox("Full frame (bypass crop, masks && MediaPipe ROI)")
         self._bypass_check.setToolTip(
-            "Capture the full sensor and ignore masks.  Done automatically while the\n"
-            "calibration panel is open and while setting the coordinate system."
+            "Capture the full sensor and ignore masks and the MediaPipe ROI.  Done\n"
+            "automatically while the calibration or camera placement panel is open\n"
+            "and while setting the coordinate system."
         )
         self._bypass_check.toggled.connect(lambda _c: self._apply_bypass_state())
         frame_v.addWidget(self._bypass_check)
@@ -1093,6 +1108,8 @@ class CaptureTab(QWidget):
         self._record_btn.setEnabled(False)
         self._record_btn.setCheckable(True)
         self._record_btn.clicked.connect(self._on_record_toggle)
+        # Fusion draws a checked button sunken, which read as "stuck pressed".
+        self._record_btn.setStyleSheet(_RECORD_BTN_QSS)
         stream_layout.addWidget(self._record_btn)
 
         self._calib_mode_btn = QPushButton("🎯  Calibration Mode")
@@ -1115,6 +1132,18 @@ class CaptureTab(QWidget):
         )
         self._pose_mode_btn.clicked.connect(self._on_pose_mode_clicked)
         stream_layout.addWidget(self._pose_mode_btn)
+        self._place_mode_btn = QPushButton("📐  Camera placement")
+        self._place_mode_btn.setCheckable(True)
+        self._place_mode_btn.setEnabled(False)
+        self._place_mode_btn.setToolTip(
+            "Guide the cameras back to a saved position: the live views show where\n"
+            "the floor board (or a reference board) must appear, and how to move\n"
+            "each camera.  Needs a calibration."
+        )
+        self._place_mode_btn.clicked.connect(self._on_place_mode_clicked)
+        stream_layout.addWidget(self._place_mode_btn)
+        for b in (self._calib_mode_btn, self._pose_mode_btn, self._place_mode_btn):
+            b.setStyleSheet(_MODE_BTN_QSS)
 
         self._status_label = QLabel("Idle")
         self._status_label.setStyleSheet("color: #888;")
@@ -1597,6 +1626,15 @@ class CaptureTab(QWidget):
         panel_v.addLayout(cols)
         self._add_bottom_panel(self._pose_panel)
 
+        # Camera placement guide (third bottom panel).
+        self._placement_panel = PlacementPanel()
+        self._placement_panel.setVisible(False)
+        self._placement_panel.calib_provider = self._placement_calib_path
+        self._placement_panel.board_provider = lambda: (
+            self._origin_board_cfg() or self._live_board_cfg()
+        )
+        self._add_bottom_panel(self._placement_panel)
+
     # ------------------------------------------------------------------
     # State management
     # ------------------------------------------------------------------
@@ -1614,13 +1652,17 @@ class CaptureTab(QWidget):
         self._content_layout.addWidget(panel)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
-        if obj in (getattr(self, "_calib_panel", None), getattr(self, "_pose_panel", None)):
+        if obj in (
+            getattr(self, "_calib_panel", None),
+            getattr(self, "_pose_panel", None),
+            getattr(self, "_placement_panel", None),
+        ):
             if event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
                 QTimer.singleShot(0, self._update_page_layout)
         return super().eventFilter(obj, event)
 
     def _bottom_panel(self) -> QWidget | None:
-        for panel in (self._calib_panel, self._pose_panel):
+        for panel in (self._calib_panel, self._pose_panel, self._placement_panel):
             if not panel.isHidden():
                 return panel
         return None
@@ -1795,6 +1837,7 @@ class CaptureTab(QWidget):
         self._record_btn.setEnabled(True)
         self._calib_mode_btn.setEnabled(True)
         self._pose_mode_btn.setEnabled(True)
+        self._place_mode_btn.setEnabled(True)
         # Lock camera assignment while streaming — changing serials mid-stream
         # would cause a mismatched pair without restarting the capture source.
         self._left_combo.setEnabled(False)
@@ -2014,6 +2057,16 @@ class CaptureTab(QWidget):
             left = CaptureTab._draw_overlay(frame.frame_left, self._det_left, "L")
             right = CaptureTab._draw_overlay(frame.frame_right, self._det_right, "R")
             left, right = self._maybe_overlay_world_axes(left, right)
+            _set_preview(self._preview_left, left)
+            _set_preview(self._preview_right, right)
+        elif self._place_mode_btn.isChecked():
+            left, right = frame.frame_left, frame.frame_right
+            offsets = (
+                tuple(getattr(frame, "roi_offset_left", (0, 0)) or (0, 0)),
+                tuple(getattr(frame, "roi_offset_right", (0, 0)) or (0, 0)),
+            )
+            if offsets == ((0, 0), (0, 0)) and not self._pool_shutdown:
+                left, right = self._placement_panel.on_frame(left, right, self._detect_pool)
             _set_preview(self._preview_left, left)
             _set_preview(self._preview_right, right)
         elif self._pose_active:
@@ -2280,6 +2333,8 @@ class CaptureTab(QWidget):
         self._pose_mode_btn.setEnabled(False)
         self._pose_mode_btn.setChecked(False)
         self._pose_panel.setVisible(False)
+        self._close_placement_mode()
+        self._place_mode_btn.setEnabled(False)
         self._last_frame = None
         # Re-enable camera assignment now that streaming has stopped.
         self._left_combo.setEnabled(True)
@@ -2385,6 +2440,7 @@ class CaptureTab(QWidget):
             self._calib_mode_btn.setChecked(False)
             return
 
+        self._close_placement_mode()
         # Mutually exclusive with Live Pose — close that panel if open so the
         # user only ever sees one bottom panel at a time.
         if self._pose_mode_btn.isChecked() or self._pose_panel.isVisible():
@@ -2441,6 +2497,45 @@ class CaptureTab(QWidget):
         self._restart_stream_at_fps(self._CALIB_FPS)
 
     # ------------------------------------------------------------------
+    # Camera placement guide
+    # ------------------------------------------------------------------
+
+    def _placement_calib_path(self) -> str:
+        for edit in (self._pose_calib_edit, self._calib_out_edit):
+            path = edit.text().strip()
+            if path and Path(path).is_file():
+                return path
+        return ""
+
+    def _on_place_mode_clicked(self, checked: bool) -> None:
+        """Open / close the camera placement panel (exclusive with the other modes)."""
+        if not checked:
+            self._close_placement_mode()
+            return
+        if self._calib_mode_btn.isChecked():
+            self._calib_mode_btn.setChecked(False)
+            self._calib_panel.setVisible(False)
+            self._detector = None
+            self._restore_fps_after_calib()
+        if self._pose_mode_btn.isChecked() or self._pose_panel.isVisible():
+            self._on_pose_close_clicked()
+        self._place_mode_btn.setChecked(True)
+        self._placement_panel.setVisible(True)
+        # K was calibrated on the full sensor: no crop while guiding.
+        self._set_auto_bypass("placement", True)
+        self._placement_panel.activate(CaptureTab._detect_lr_pool)
+
+    def _close_placement_mode(self) -> None:
+        if not hasattr(self, "_placement_panel"):
+            return
+        was_open = self._place_mode_btn.isChecked() or not self._placement_panel.isHidden()
+        self._place_mode_btn.setChecked(False)
+        self._placement_panel.deactivate()
+        self._placement_panel.setVisible(False)
+        if was_open or "placement" in self._bypass_reasons:
+            self._set_auto_bypass("placement", False)
+
+    # ------------------------------------------------------------------
     # Live Pose Tracking — handlers
     # ------------------------------------------------------------------
 
@@ -2449,6 +2544,7 @@ class CaptureTab(QWidget):
         if not checked:
             self._on_pose_close_clicked()
             return
+        self._close_placement_mode()
         # Close calibration mode first if it's open (mutually exclusive).
         if self._calib_mode_btn.isChecked():
             self._calib_mode_btn.setChecked(False)

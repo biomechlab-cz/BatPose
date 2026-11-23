@@ -108,6 +108,7 @@ def test_legend_hidden_curve_sticks(tab, qtbot):
 
 def test_csv_headers_follow_convention(tab, tmp_path):
     tab.set_convention("anatomical")
+    tab._set_all_angles(True)  # the export writes the ticked angles
     out = tmp_path / "a.csv"
     with patch.object(at.QFileDialog, "getSaveFileName", return_value=(str(out), "")):
         tab._on_export_full_csv()

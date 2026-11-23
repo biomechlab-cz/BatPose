@@ -74,7 +74,7 @@ from app.gui.pose2d_preview import Pose2DPreview, PoseViewsRow, derive_pose2d_pa
 from app.gui.project_paths import ProjectPaths
 from app.gui.sensor_plots import SensorPlotsWidget
 from app.gui.viewer3d import SkeletonViewer3D
-from app.movesense.stats import OVERLAY_CHANNELS, channel_series, sensor_stats
+from app.movesense.stats import OVERLAY_CHANNELS, OVERLAY_COLUMNS, channel_series, sensor_stats
 from app.movesense.stats import ROWS as SENSOR_ROWS
 
 
@@ -869,6 +869,7 @@ class AnalysisTab(QWidget):
                 self._curves.append(curve)
         finally:
             self._rebuilding = False
+        self._rebuild_legend()
         lo, hi = angle_set(conv).y_range
         self._plot_widget.setYRange(lo, hi)
 
@@ -934,7 +935,7 @@ class AnalysisTab(QWidget):
         pw.setLabel("left", "Angle (°)")
         pw.setLabel("bottom", "Time (s)")
         pw.showGrid(x=True, y=True, alpha=0.3)
-        legend = pw.addLegend(offset=(-10, 10))
+        legend = pw.addLegend(offset=(-10, 10), labelTextSize="8pt", verSpacing=-6)
         legend.setBrush((30, 30, 30, 200))
         self._legend = legend
         # Curves (one per angle) are created by _rebuild_angle_widgets().
@@ -948,6 +949,7 @@ class AnalysisTab(QWidget):
         self._overlay_vb.setXLink(pi)
         pi.vb.sigResized.connect(self._sync_overlay_geometry)
         self._overlay_curves: dict[str, pg.PlotDataItem] = {}
+        self._overlay_labels: dict[str, str] = {}
 
         # Frame cursor
         self._cursor = pg.InfiniteLine(
@@ -1174,6 +1176,26 @@ class AnalysisTab(QWidget):
         app_settings().setValue(f"analysis/angles_off/{self._convention}", off)
         self._redraw_curves()
         self._refresh_full_stats()
+        self._rebuild_legend()
+
+    def _rebuild_legend(self) -> None:
+        """Legend = checked angles + sensor overlays, in 1-3 columns, small text."""
+        legend = self._legend
+        legend.clear()
+        n = 0
+        for cb, curve in zip(self._angle_checks, getattr(self, "_curves", [])):
+            if cb.isChecked():
+                legend.addItem(curve, cb.text())
+                n += 1
+        labels = getattr(self, "_overlay_labels", {})
+        for kind, curve in getattr(self, "_overlay_curves", {}).items():
+            legend.addItem(curve, labels.get(kind, kind))
+            n += 1
+        legend.setColumnCount(1 if n <= 6 else 2 if n <= 12 else 3)
+
+    @property
+    def legend_labels(self) -> list[str]:
+        return [label.text for _sample, label in self._legend.items]
 
     # ------------------------------------------------------------------
     # Sensor overlay on the angle chart
@@ -1197,9 +1219,9 @@ class AnalysisTab(QWidget):
         """(Re)draw the checked Movesense channels on the right axis."""
         pi = self._plot_widget.getPlotItem()
         for curve in self._overlay_curves.values():
-            self._legend.removeItem(curve)
             self._overlay_vb.removeItem(curve)
         self._overlay_curves = {}
+        self._overlay_labels = {}
         sp = self._sensor_plots
         data = sp.data
         present = set(data.streams) if data is not None else set()
@@ -1227,13 +1249,14 @@ class AnalysisTab(QWidget):
                     connect="finite",
                 )
                 self._overlay_vb.addItem(curve)
-                self._legend.addItem(curve, f"{label} ({unit})")
+                self._overlay_labels[kind] = f"{label} ({unit})"
                 curve.setVisible(kind not in hidden)
                 curve.visibleChanged.connect(self._save_legend_state)
                 self._overlay_curves[kind] = curve
                 units.append(f"{label} ({unit})")
         finally:
             self._rebuilding = False
+        self._rebuild_legend()
         if units:
             pi.showAxis("right")
             pi.setLabel("right", " / ".join(units))
@@ -1379,9 +1402,8 @@ class AnalysisTab(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Save segment CSV", default_name, "CSV (*.csv)")
         if not path:
             return
-        seg = self._angles[f0 : f1 + 1]
         try:
-            angles_to_csv(path, seg, fps=self._fps, angle_names=[d.name for d in self._defs()])
+            self._write_export(path, f0, f1)
         except Exception as exc:
             self._set_status(f"Save failed: {exc}")
             return
@@ -1455,13 +1477,46 @@ class AnalysisTab(QWidget):
         if not path:
             return
         try:
-            angles_to_csv(
-                path, self._angles, fps=self._fps, angle_names=[d.name for d in self._defs()]
-            )
+            self._write_export(path, 0, self._angles.shape[0] - 1)
         except Exception as exc:
             self._set_status(f"Export failed: {exc}")
             return
         self._set_status(f"Exported to {Path(path).name}")
+
+    def export_columns(self) -> tuple[list[int], list[str]]:
+        """What an export writes: checked angle indices, checked sensor channels."""
+        angles = [k for k, cb in enumerate(self._angle_checks) if cb.isChecked()]
+        data = self._sensor_plots.data
+        present = (
+            set(data.streams) if data is not None and not self._sensor_plots.sensor_only else set()
+        )
+        kinds = [
+            kind
+            for kind, _label, _unit in OVERLAY_CHANNELS
+            if kind in present and self._overlay_checks[kind].isChecked()
+        ]
+        return angles, kinds
+
+    def _write_export(self, path: str, f0: int, f1: int) -> None:
+        """Checked angles + checked sensor channels (sampled at each frame), f0..f1."""
+        idx, kinds = self.export_columns()
+        if not idx and not kinds:
+            raise ValueError("nothing selected: tick at least one angle or sensor channel")
+        defs = self._defs()
+        n = self._angles.shape[0]
+        extra = {}
+        for kind in kinds:
+            v = self._sensor_plots.values_at_frames(kind, n)
+            if v is not None:
+                extra[OVERLAY_COLUMNS[kind]] = v[f0 : f1 + 1]
+        angles_to_csv(
+            path,
+            self._angles[f0 : f1 + 1][..., idx],
+            fps=self._fps,
+            angle_names=[defs[k].name for k in idx],
+            extra=extra,
+            frame_offset=f0,
+        )
 
     # =========================================================================
     # Rendering helpers

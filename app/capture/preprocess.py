@@ -97,6 +97,52 @@ class CameraPreprocess:
         return CameraPreprocess(masks=tuple(masks), roi=roi)
 
 
+def translated(config: CameraPreprocess, dx: int, dy: int) -> CameraPreprocess:
+    """*config*'s masks / ROI moved by (dx, dy), without clipping (e.g. video → sensor px)."""
+    masks = tuple((x + dx, y + dy, w, h) for x, y, w, h in config.masks)
+    roi = None
+    if config.roi is not None:
+        x, y, w, h = config.roi
+        roi = (x + dx, y + dy, w, h)
+    return CameraPreprocess(masks=masks, roi=roi)
+
+
+def describe_pose_input(
+    configured: CameraPreprocess | None,
+    used: CameraPreprocess | None,
+    crop: tuple[int, int, int, int] | None = None,
+) -> tuple[str, str | None]:
+    """(what MediaPipe gets, warning or None) for one camera, for the run log.
+
+    *configured* is in sensor pixels, *used* in the video's pixels (after the camera
+    *crop* shift).  The warning says when the ROI had to be moved, shrunk or dropped.
+    """
+    ox, oy = (crop[0], crop[1]) if crop is not None else (0, 0)
+    used = used or CameraPreprocess()
+    parts = []
+    if used.roi is not None:
+        x, y, side, _ = used.roi
+        where = f"({x},{y})" + (f" = sensor ({x + ox},{y + oy})" if crop is not None else "")
+        parts.append(f"ROI {side}x{side} at {where}")
+    else:
+        parts.append("full frame (no ROI)")
+    if used.masks:
+        parts.append(f"{len(used.masks)} mask(s)")
+    warning = None
+    if configured is not None and configured.roi is not None:
+        cx, cy, cs, _ = configured.roi
+        if used.roi is None:
+            warning = (
+                f"MediaPipe ROI {cs}x{cs} at ({cx},{cy}) lies outside the camera crop: not used"
+            )
+        elif used.roi != (cx - ox, cy - oy, cs, cs):
+            warning = (
+                f"MediaPipe ROI {cs}x{cs} at ({cx},{cy}) did not fit the camera crop: "
+                f"moved / shrunk to {used.roi[2]}x{used.roi[2]}"
+            )
+    return "MediaPipe input: " + ", ".join(parts), warning
+
+
 @dataclass(frozen=True)
 class PreprocessSettings:
     """Project-level preprocessing settings for the stereo pair."""

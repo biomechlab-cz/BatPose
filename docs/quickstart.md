@@ -56,6 +56,7 @@ Every default path then points into it:
 | Calibration | `<project>/calibration.yml` |
 | Masks / MediaPipe ROI | `<project>/preprocess.json` |
 | Subject (name / ID / notes) | `<project>/subject.json` |
+| Saved camera placement | `<project>/placement.yml` (see docs/camera_placement.md) |
 | 2D / 3D results | `<project>/pose2d_*.npz`, `<project>/<recording>.npz` |
 | CSV exports | `<project>/exports/` |
 
@@ -215,6 +216,14 @@ python -m app.recon3d --calib project/calibration.yml --pose2d project/ --out pr
 
 In the GUI, use the **Export CSV…** button in the Reconstruction tab.
 The CSV contains columns: `frame, time_s, person, j0_x, j0_y, j0_z, j0_conf, …, j16_conf`.
+
+The Analysis tab's **Export full CSV…** / segment export writes the **ticked** angles
+and the **ticked sensor overlay channels** (Movesense, when loaded), one row per video
+frame: `frame, time_s, person, <angles…>, HR_bpm, acc_norm_m_s2, gyro_norm_deg_s, ECG_mV`.
+Sensor values are interpolated at each frame time with the current sensor offset, and
+left blank where the sensor has no data. ECG is therefore at the video frame rate here;
+for full-rate sensor data use **Export CSV** under the sensor plots. A segment export
+keeps the recording's frame numbers.
 
 ---
 

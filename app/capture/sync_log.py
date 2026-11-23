@@ -74,7 +74,10 @@ def sensor_roi(info: dict | None, side: str) -> tuple[int, int, int, int] | None
     roi = (info or {}).get(f"sensor_roi_{side}")
     if not roi or len(roi) != 4:
         return None
-    return tuple(int(v) for v in roi)
+    roi = tuple(int(v) for v in roi)
+    if roi[2] <= 0 or roi[3] <= 0:
+        return None  # unknown size (sensor size could not be read): treat as no crop
+    return roi
 
 
 def recording_info_for_video(video: str) -> tuple[dict | None, str | None]:

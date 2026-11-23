@@ -106,6 +106,45 @@ OVERLAY_CHANNELS: list[tuple[str, str, str]] = [
 ]
 
 
+#: CSV column name of each overlay channel when exported with the angles.
+OVERLAY_COLUMNS: dict[str, str] = {
+    "hr": "HR_bpm",
+    "acc": "acc_norm_m_s2",
+    "gyro": "gyro_norm_deg_s",
+    "ecg": "ECG_mV",
+}
+
+
+def sample_at(
+    x: np.ndarray, y: np.ndarray, xq: np.ndarray, max_gap_factor: float = 2.0
+) -> np.ndarray:
+    """Linear interpolation of samples (*x*, *y*) at *xq*.
+
+    NaN outside the sampled range, at non-finite samples, and inside gaps longer than
+    *max_gap_factor* x the median sample period (lost packets, logging pauses).
+    """
+    x = np.asarray(x, np.float64)
+    y = np.asarray(y, np.float64)
+    xq = np.asarray(xq, np.float64)
+    n = min(len(x), len(y))
+    x, y = x[:n], y[:n]
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    out = np.full(len(xq), np.nan)
+    if len(x) < 2:
+        return out
+    order = np.argsort(x, kind="stable")
+    x, y = x[order], y[order]
+    out = np.interp(xq, x, y, left=np.nan, right=np.nan)
+    dx = np.diff(x)
+    med = float(np.median(dx[dx > 0])) if np.any(dx > 0) else 0.0
+    if med > 0:
+        i = np.clip(np.searchsorted(x, xq, side="right"), 1, len(x) - 1)
+        gap = x[i] - x[i - 1]
+        out[gap > max_gap_factor * med] = np.nan
+    return out
+
+
 def channel_series(stream: Stream) -> np.ndarray:
     """One value per sample for plotting: HR bpm, |xyz| for 3-axis, else the samples."""
     v = np.asarray(stream.values, np.float64)

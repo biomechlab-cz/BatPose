@@ -118,6 +118,8 @@ Streaming ECG uses the raw path `/Meas/ECG/<hz>` (scaled to mV).
   shown on its own (Sensor stats tab).
 - **File → Open sensor recording…** does the same for both the Reconstruction and
   the Analysis tab.
+- **Export full CSV…** adds the ticked overlay channels to the angle CSV, sampled
+  at each video frame (see docs/quickstart.md, Export).
 
 ## Files (next to the videos)
 
@@ -140,7 +142,7 @@ To refine it by hand in the Reconstruction / 3D view or the Analysis tab:
 
 - **Sensor offset**: set it in ms, with ±10 / ±100 buttons.
 - **Drag to shift**: drag the data on the plots.
-- **Pose overlay**: draws the torso's vertical acceleration from the 3D pose on
+- **Pose vertical acc**: draws the torso's vertical acceleration from the 3D pose on
   the Acc plot, to help line the two up.
 
 The offset is shared by both tabs and saved in `<prefix>_movesense.json`.
