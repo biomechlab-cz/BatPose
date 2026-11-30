@@ -1986,6 +1986,25 @@ class CaptureTab(QWidget):
             self._record_btn.setText("Start Recording")
             self._rec_status.setText("")
 
+    def _show_write_health(self) -> None:
+        """REC label: warn while recording when video writing falls behind."""
+        worker = self._worker
+        if worker is None:
+            return
+        gaps = int(getattr(worker, "gap_frames", 0))
+        backlog = float(getattr(worker, "write_backlog", 0.0))
+        if gaps:
+            text = (
+                f"● REC — {gaps} black frame(s): this computer cannot write the video "
+                "fast enough (lower the frame rate, crop, or stop Live Pose)"
+            )
+        elif backlog >= 0.5:
+            text = f"● REC — video writing is falling behind ({backlog:.0%} of buffer)"
+        else:
+            text = "● REC"
+        if self._rec_status.text() != text:
+            self._rec_status.setText(text)
+
     def _on_frame_ready(self, frame) -> None:
         self._last_frame = frame
         if self._frame_setup_dirty:  # source started: applied crop / max fps now known
@@ -2009,6 +2028,8 @@ class CaptureTab(QWidget):
         else:
             self._drop_label.setText("0")
             self._drop_label.setStyleSheet("color: inherit;")
+        if self._is_recording:
+            self._show_write_health()
 
         if self._calib_mode_btn.isChecked():
             # Collect completed detection result and pair it with the submitted frames

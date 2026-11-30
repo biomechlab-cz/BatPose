@@ -51,6 +51,17 @@ def _timestamps_path(left: str, right: str) -> str:
     return timestamps_path(left, right)
 
 
+def _queue_full_slots(left: str, right: str) -> int:
+    """Black frames stored because writing fell behind (``_sync.json``), or 0."""
+    from .recording_paths import sync_summary_path
+
+    try:
+        with open(sync_summary_path(left, right), encoding="utf-8") as fh:
+            return int(json.load(fh).get("queue_full_slots") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
 def _rate_jitter(jitter_us: float) -> str:
     """Same rating bands as the live Sync Δt indicator."""
     if jitter_us < 50:
@@ -155,6 +166,12 @@ def analyze(left: str, right: str, max_jitter_us: float = 1000.0) -> dict[str, A
                 f"gaps: {rep['invalid_left']} left / {rep['invalid_right']} right frame(s) "
                 "missing (explicit placeholders; ignored downstream)"
             )
+        rep["write_gaps"] = _queue_full_slots(left, right)
+        if rep["write_gaps"]:
+            rep["warnings"].append(
+                f"{rep['write_gaps']} frame(s) stored black because the computer could not "
+                "write the video fast enough (lower the frame rate, crop, or stop Live Pose)"
+            )
     else:
         pairs = [
             (r["hw_left_ns"], r["hw_right_ns"])
@@ -222,6 +239,8 @@ def summary_line(rep: dict[str, Any]) -> str:
     parts = [f"{rep['frames_left']} frames"]
     if rep.get("format") == "v2":
         parts.append(f"{rep.get('invalid_left', 0) + rep.get('invalid_right', 0)} gaps")
+        if rep.get("write_gaps"):
+            parts.append(f"{rep['write_gaps']} black: writing too slow")
     if "jitter_us" in rep:
         parts.append(f"jitter {rep['jitter_us']:.0f} us")
     if rep["passed"]:

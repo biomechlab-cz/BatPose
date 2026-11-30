@@ -150,7 +150,7 @@ class TestWriterOpenFailure:
         try:
             assert w.isOpened()
         finally:
-            w.release()
+            w.close()
 
     def test_recording_to_bad_path_aborts_with_error(self, tmp_path):
         """End-to-end: begin_recording into a missing folder must raise (the
@@ -175,15 +175,15 @@ class TestWriterOpenFailure:
         class _BadWriter:
             released = False
 
-            def write(self, frame):
+            def write_jpeg(self, data):
                 raise RuntimeError("disk full")
 
-            def release(self):
+            def close(self):
                 self.released = True
 
         q: queue.Queue = queue.Queue()
         for _ in range(3):
-            q.put(np.zeros((4, 4, 3), np.uint8))
+            q.put(b"\xff\xd8jpeg")
         q.put(None)  # sentinel
 
         bad = _BadWriter()
@@ -236,6 +236,64 @@ class TestGapsStayAligned:
         rows = self._rows(out_l, out_r)
         assert len(rows) == 12 == _frame_count(out_l) == _frame_count(out_r)
         assert all(r["valid_left"] == "0" and r["valid_right"] == "0" for r in rows)
+
+
+class TestSlowWriterRecovers:
+    """Field bug (2026-11): on a laptop the writers fell behind at 50 fps, the
+    queue filled after ~7 s and — because black gap tokens counted as queued —
+    every later frame was black.  Gaps must not lock the recording into black."""
+
+    def test_backlog_full_then_real_frames_resume(self, tmp_path, monkeypatch):
+        import json
+        import threading
+        import time
+
+        from app.capture.mjpeg_avi import MjpegAviWriter
+
+        monkeypatch.setattr(CaptureWorker, "_WRITE_QUEUE_FRAMES", 3)
+        gate = threading.Event()
+        real_write = MjpegAviWriter.write_jpeg
+        calls = [0]
+
+        def slow_write(self, data):
+            calls[0] += 1
+            if calls[0] <= 2:  # the first frames stall until the producer ran ahead
+                gate.wait(5.0)
+            real_write(self, data)
+
+        monkeypatch.setattr(MjpegAviWriter, "write_jpeg", slow_write)
+
+        class _PacedSource(_FakeSource):
+            def read(self):
+                if self._i == 10:
+                    gate.set()  # the disk "recovers"
+                if self._i > 10:
+                    time.sleep(0.01)  # give the writers time between frames
+                return super().read()
+
+        out_l, out_r = str(tmp_path / "w_left.avi"), str(tmp_path / "w_right.avi")
+        worker = CaptureWorker(_PacedSource(60))
+        worker.begin_recording(out_l, out_r)
+        worker._run()
+
+        with open(CaptureWorker._timestamps_path(out_l, out_r), newline="") as f:
+            rows = list(csv.DictReader(f))
+        valid = [r["valid_left"] == "1" for r in rows]
+        assert len(rows) == 60 == _frame_count(out_l) == _frame_count(out_r)
+        assert not all(valid[3:10])  # the backlog filled: some gaps
+        assert all(valid[-20:])  # ...and recording recovered (no black tail)
+        summary = json.loads(Path(CaptureWorker._sync_summary_path(out_l, out_r)).read_text())
+        assert summary["queue_full_slots"] == valid.count(False) == worker.gap_frames
+        assert summary["write_backlog_max"] >= 3
+
+    def test_recorded_frames_match_the_images(self, tmp_path):
+        out_l, out_r = _run_recording(tmp_path, n=6)
+        cap = cv2.VideoCapture(out_r)
+        for i in range(6):
+            ok, img = cap.read()
+            assert ok
+            assert abs(float(img.mean()) - (i * 7) % 255) < 2.0
+        cap.release()
 
 
 def test_sync_summary_records_subject(tmp_path):

@@ -342,8 +342,8 @@ TIMESTAMP_COLUMNS = (
     "valid_right",
 )
 
-#: Queue token telling a writer thread to encode a black frame for a slot whose
-#: image could not be queued (write queue full) — keeps the video index-aligned.
+#: Queue token telling a writer thread to store a black frame for a slot whose
+#: image could not be queued (write backlog full) — keeps the video index-aligned.
 _GAP = object()
 
 
@@ -367,21 +367,21 @@ class CaptureWorker(_BaseWorker):
     When recording stops (or the worker is cancelled while recording), recording_finished
     is emitted with the output file paths.
 
-    Write architecture (one writer thread PER CAMERA)
-    -------------------------------------------------
-    Synchronous VideoWriter.write() blocks the camera-read thread long enough
-    for the FLIR's NewestOnly buffer to drop frames during encoding / disk I/O.
-    Disk writes are therefore delegated to background writer threads; the read
-    thread only copies the pixel data into a queue and continues.
+    Write architecture (parallel JPEG encoding, one file writer PER CAMERA)
+    ----------------------------------------------------------------------
+    The read thread never encodes: it copies each image and submits it to a
+    shared JPEG encoder pool (``cv2.imencode``, which releases the GIL, so the
+    pool scales with the cores).  Each camera has a writer thread that takes the
+    encoded frames in order and appends them to an MJPEG AVI
+    (:class:`app.capture.mjpeg_avi.MjpegAviWriter`).
 
-    Crucially there is **one writer thread per camera**, each with its own
-    queue.  Encoding a single 1920×1200 MJPEG frame takes ~15 ms, so a single
-    thread encoding *both* cameras sequentially tops out near ~32 fps — below a
-    50 fps capture rate.  The queue then fills and frames are dropped, yet the
-    file is still tagged at the nominal fps, which **compresses time and makes
-    the clip play back too fast** (and corrupts downstream velocity/angle
-    timing).  Two parallel writers roughly double throughput (~60+ fps), so the
-    queues stay drained and no frames are dropped.
+    ``cv2.VideoWriter`` used to encode on the writer thread (~16 ms per
+    1920×1200 frame even on a fast desktop): a laptop could not sustain 50 fps,
+    the write queue filled after a few seconds and — because black gap frames
+    also counted as queued — every later frame was black (field report, 2026-11).
+    Now only *real* images count toward the backlog limit and a gap costs no
+    encoding (one pre-encoded black JPEG), so a machine that is briefly too slow
+    gets a few black frames and then records normally again.
 
     The per-frame timestamp sidecar is written by the capture (producer) thread
     itself — it is tiny (one CSV line) and keeps the recorded timestamps exactly
@@ -390,8 +390,9 @@ class CaptureWorker(_BaseWorker):
     Every slot the source delivers becomes exactly one video frame and one CSV row
     in both files — including slots where a camera lost the exposure (the source
     hands a black placeholder, ``valid_*=0``) and slots whose images could not be
-    queued because the writers fell behind (a black frame is encoded instead and
-    the row is marked ``valid_left=valid_right=0``).  Video frame *n* is therefore
+    queued because the writers fell behind (a black frame is stored instead and
+    the row is marked ``valid_left=valid_right=0``; ``gap_frames`` counts them
+    live for the GUI).  Video frame *n* is therefore
     always frame period *n*, and gaps are explicit instead of silently shortening
     the clip.  A ``<prefix>_sync.json`` summary is written next to the CSV.
 
@@ -403,13 +404,19 @@ class CaptureWorker(_BaseWorker):
     frame_ready = Signal(object)  # CaptureFrame
     recording_finished = Signal(str, str)  # left_path, right_path
 
-    #: Per-camera write-queue depth.  At 50 fps this is ~1.8 s of headroom for a
-    #: writer to absorb transient I/O spikes without dropping frames.
+    #: Per-camera limit of images waiting to be encoded / written.  At 50 fps this
+    #: is ~1.8 s of headroom for transient I/O spikes.
     _WRITE_QUEUE_FRAMES = 90
+    #: JPEG quality of recorded frames (85 ≈ the image error of the former
+    #: cv2.VideoWriter MJPG output).
+    JPEG_QUALITY = 85
 
     def __init__(self, source, parent=None):
         super().__init__(parent)
         self._source = source
+        # Live recording health, read by the GUI thread (plain ints/floats).
+        self.gap_frames = 0  # slots stored black because writing fell behind
+        self.write_backlog = 0.0  # 0..1 of _WRITE_QUEUE_FRAMES
         # These are written by the main thread and read by the worker thread.
         # Plain bool/str assignments are atomic under the GIL.
         self._do_record: bool = False
@@ -447,52 +454,62 @@ class CaptureWorker(_BaseWorker):
 
     @staticmethod
     def _open_video_writer(out_path: str, fps: float, frame_w: int, frame_h: int):
-        """Create an MJPG VideoWriter and FAIL LOUDLY if it could not open.
+        """Create the MJPEG AVI writer and FAIL LOUDLY if the file cannot be made.
 
-        cv2.VideoWriter never raises on a bad path / unavailable codec — it just
-        returns a writer whose write() calls are silently discarded, so a broken
-        recording would otherwise look like a saved one.
+        A broken recording must never look like a saved one.
         """
-        writer = _cv2.VideoWriter(
-            out_path, _cv2.VideoWriter_fourcc(*"MJPG"), fps, (frame_w, frame_h)
-        )
-        if not writer.isOpened():
-            writer.release()
+        from app.capture.mjpeg_avi import MjpegAviWriter
+
+        try:
+            return MjpegAviWriter(out_path, fps, frame_w, frame_h)
+        except (OSError, ValueError) as exc:
             raise RuntimeError(
                 f"Could not open video writer for {out_path!r} "
-                "(check the output folder exists and is writable, and that the "
-                "MJPG codec is available)."
-            )
-        return writer
+                f"(check the output folder exists and is writable): {exc}"
+            ) from exc
+
+    @staticmethod
+    def _encoder_threads() -> int:
+        """JPEG encoder pool size: half the cores, 2..8 (both cameras share it)."""
+        import os
+
+        return max(2, min(8, (os.cpu_count() or 4) // 2))
 
     @staticmethod
     def _camera_writer(
         q: queue.Queue[Any],
         writer,
         errors: list,
-        blank=None,
+        blank: bytes | None = None,
+        done: list | None = None,
     ) -> None:
-        """Drain *q* and write frames for ONE camera via an already-open writer.
+        """Drain *q* and append frames for ONE camera via an already-open writer.
 
-        Each item is an independent numpy frame copy; a ``None`` sentinel
-        signals the thread to flush and exit.  After creation the VideoWriter is
-        used exclusively by this thread.  On a write error the queue keeps being
-        drained (discarding frames) — a dead consumer would deadlock the
-        producer's blocking ``q.put(None)`` sentinel at stop time.
+        Items are, in frame order: a Future of JPEG bytes (from the encoder pool),
+        JPEG bytes, or ``_GAP`` (stores *blank*); ``None`` is the stop sentinel.
+        ``done[0]`` counts real images written (only this thread updates it; the
+        producer reads it to measure the backlog).  On an error the queue keeps
+        being drained (discarding frames) — a dead consumer would deadlock the
+        producer's ``q.put(None)`` sentinel at stop time.
         """
         try:
             while True:
-                frame = q.get()
-                if frame is None:  # sentinel — flush and exit
+                item = q.get()
+                if item is None:  # sentinel — flush and exit
                     break
-                writer.write(blank if frame is _GAP else frame)
+                if item is _GAP:
+                    writer.write_jpeg(blank)
+                    continue
+                writer.write_jpeg(item.result() if hasattr(item, "result") else item)
+                if done is not None:
+                    done[0] += 1
         except Exception as exc:
             errors.append(exc)
             while True:  # keep draining so stop can't deadlock
                 if q.get() is None:
                     break
         finally:
-            writer.release()
+            writer.close()
 
     # ------------------------------------------------------------------
     # Main capture loop
@@ -517,6 +534,11 @@ class CaptureWorker(_BaseWorker):
         thread_r: threading.Thread | None = None
         errors_l: list = []
         errors_r: list = []
+        pool: Any = None  # JPEG encoder pool shared by both cameras
+        done_l: list = [0]  # real images written (writer threads update these)
+        done_r: list = [0]
+        sent = [0, 0]  # real images submitted per camera (this thread)
+        last_gap_msg = [0]
         ts_fh: Any = None  # timestamp sidecar, owned by THIS (producer) thread
         rec_stats: dict = {}  # per-recording sync counters for <prefix>_sync.json
         first_hw_ns: int | None = None
@@ -524,36 +546,43 @@ class CaptureWorker(_BaseWorker):
 
         def _start_writers(size_l: tuple[int, int], size_r: tuple[int, int]) -> None:
             # Each camera has its own frame size (camera crops may differ).
-            nonlocal q_l, q_r, thread_l, thread_r, ts_fh
+            nonlocal q_l, q_r, thread_l, thread_r, ts_fh, pool
+            from concurrent.futures import ThreadPoolExecutor
+
+            from app.capture.mjpeg_avi import encode_jpeg
+
             fps = self._source.fps
-            # Open both writers HERE (producer thread) so a bad path / missing
-            # codec aborts recording with a visible error instead of silently
-            # producing an unplayable file (cv2 write() on an unopened writer
-            # is a no-op).  The opened writers are handed to the threads.
+            # Open both writers HERE (producer thread) so a bad path aborts
+            # recording with a visible error instead of a silently missing file.
+            # The opened writers are handed to the threads.
             writer_l = self._open_video_writer(self._out_left, fps, size_l[1], size_l[0])
             try:
                 writer_r = self._open_video_writer(self._out_right, fps, size_r[1], size_r[0])
             except Exception:
-                writer_l.release()
+                writer_l.close()
                 raise
-            # Unbounded queues: the image soft-limit is enforced by the producer
-            # (qsize check below); tiny _GAP tokens and the stop sentinel must
+            # Unbounded queues: the image limit is enforced by the producer
+            # (backlog check below); tiny _GAP tokens and the stop sentinel must
             # always fit, so neither can block or be lost.
             q_l = queue.Queue()
             q_r = queue.Queue()
             errors_l.clear()
             errors_r.clear()
-            blank_l = np.zeros((*size_l, 3), dtype=np.uint8)
-            blank_r = np.zeros((*size_r, 3), dtype=np.uint8)
+            done_l[0] = done_r[0] = 0
+            sent[0] = sent[1] = 0
+            pool = ThreadPoolExecutor(self._encoder_threads(), thread_name_prefix="capture-jpeg")
+            # One black JPEG per camera, encoded once: a gap costs no encoding.
+            blank_l = encode_jpeg(np.zeros((*size_l, 3), dtype=np.uint8), self.JPEG_QUALITY)
+            blank_r = encode_jpeg(np.zeros((*size_r, 3), dtype=np.uint8), self.JPEG_QUALITY)
             thread_l = threading.Thread(
                 target=self._camera_writer,
-                args=(q_l, writer_l, errors_l, blank_l),
+                args=(q_l, writer_l, errors_l, blank_l, done_l),
                 name="capture-writer-left",
                 daemon=True,
             )
             thread_r = threading.Thread(
                 target=self._camera_writer,
-                args=(q_r, writer_r, errors_r, blank_r),
+                args=(q_r, writer_r, errors_r, blank_r, done_r),
                 name="capture-writer-right",
                 daemon=True,
             )
@@ -566,7 +595,11 @@ class CaptureWorker(_BaseWorker):
                 newline="",
             )
             ts_fh.write(",".join(TIMESTAMP_COLUMNS) + "\n")
-            rec_stats.update(invalid_left=0, invalid_right=0, queue_full=0, clock="none")
+            rec_stats.update(
+                invalid_left=0, invalid_right=0, queue_full=0, clock="none", max_backlog=0
+            )
+            self.gap_frames = 0
+            self.write_backlog = 0.0
             # Wall-clock anchor: frame times are perf_counter_ns; this pair maps
             # them to UTC so external sensors (Movesense) can be aligned later.
             from app.movesense.timesync import clock_pair
@@ -575,7 +608,7 @@ class CaptureWorker(_BaseWorker):
             rec_stats.update(rec_start_perf_ns=pair.perf_ns, rec_start_unix_ns=pair.unix_ns)
 
         def _stop_writers() -> None:
-            nonlocal q_l, q_r, thread_l, thread_r, ts_fh
+            nonlocal q_l, q_r, thread_l, thread_r, ts_fh, pool
             for q in (q_l, q_r):
                 if q is not None:
                     q.put(None)  # sentinel
@@ -584,10 +617,13 @@ class CaptureWorker(_BaseWorker):
                     th.join(timeout=30.0)
                     if th.is_alive():
                         self._progress(0, "WARNING: writer thread did not finish in 30 s")
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
             if ts_fh is not None:
                 ts_fh.close()
                 _write_sync_summary()
-            q_l = q_r = thread_l = thread_r = ts_fh = None
+            q_l = q_r = thread_l = thread_r = ts_fh = pool = None
+            self.write_backlog = 0.0
 
         def _write_sync_summary() -> None:
             import json
@@ -599,6 +635,10 @@ class CaptureWorker(_BaseWorker):
                 "invalid_left": rec_stats.get("invalid_left", 0),
                 "invalid_right": rec_stats.get("invalid_right", 0),
                 "queue_full_slots": rec_stats.get("queue_full", 0),
+                "write_backlog_max": rec_stats.get("max_backlog", 0),
+                "write_backlog_limit": self._WRITE_QUEUE_FRAMES,
+                "jpeg_quality": self.JPEG_QUALITY,
+                "encoder_threads": self._encoder_threads(),
                 "clock_alignment": rec_stats.get("clock", "none"),
                 "source": type(self._source).__name__,
                 "rec_start_perf_ns": rec_stats.get("rec_start_perf_ns"),
@@ -671,30 +711,43 @@ class CaptureWorker(_BaseWorker):
                     self.recording_finished.emit(self._out_left, self._out_right)
 
                 if was_recording and q_l is not None and q_r is not None:
-                    # Encoding now runs on two parallel writer threads (one per
-                    # camera).  The capture thread only copies pixel data (so it
-                    # outlives the camera DMA buffer) and writes the tiny CSV row.
-                    # Both queues are gated together so left/right frame indices
-                    # stay aligned with the timestamp sidecar.
+                    # The capture thread only copies pixel data (the GUI may draw
+                    # on the frame it is shown), submits it to the encoder pool and
+                    # writes the tiny CSV row.  Both cameras are gated together so
+                    # left/right frame indices stay aligned with the sidecar.
                     valid_l = bool(getattr(frame, "valid_left", True))
                     valid_r = bool(getattr(frame, "valid_right", True))
-                    if (
-                        q_l.qsize() < self._WRITE_QUEUE_FRAMES
-                        and q_r.qsize() < self._WRITE_QUEUE_FRAMES
-                    ):
-                        q_l.put_nowait(frame.frame_left.copy())
-                        q_r.put_nowait(frame.frame_right.copy())
+                    # Backlog = real images not yet written (gaps don't count:
+                    # they cost nothing, so counting them would never let it drain).
+                    backlog = max(sent[0] - done_l[0], sent[1] - done_r[0])
+                    rec_stats["max_backlog"] = max(rec_stats.get("max_backlog", 0), backlog)
+                    self.write_backlog = min(1.0, backlog / max(1, self._WRITE_QUEUE_FRAMES))
+                    if backlog < self._WRITE_QUEUE_FRAMES:
+                        from app.capture.mjpeg_avi import encode_jpeg
+
+                        quality = self.JPEG_QUALITY
+                        q_l.put_nowait(pool.submit(encode_jpeg, frame.frame_left.copy(), quality))
+                        q_r.put_nowait(pool.submit(encode_jpeg, frame.frame_right.copy(), quality))
+                        sent[0] += 1
+                        sent[1] += 1
                     else:
                         # Writers fell behind: never stall the camera read (that
                         # would drop at the hardware buffer) and never skip the
-                        # slot (that would shorten the clip) — encode black frames
+                        # slot (that would shorten the clip) — store black frames
                         # and flag the row instead.
                         q_l.put_nowait(_GAP)
                         q_r.put_nowait(_GAP)
                         valid_l = valid_r = False
                         dropped_frames += 1
+                        self.gap_frames += 1
                         rec_stats["queue_full"] = rec_stats.get("queue_full", 0) + 1
-                        self._progress(0, f"Frame {frame.frame_index}: write queue full (gap)")
+                        if rec_idx - last_gap_msg[0] >= self._source.fps or self.gap_frames == 1:
+                            last_gap_msg[0] = rec_idx
+                            self._progress(
+                                0,
+                                f"⚠ {self.gap_frames} black frame(s): the computer cannot "
+                                "write the video fast enough",
+                            )
                     rec_stats["invalid_left"] = rec_stats.get("invalid_left", 0) + (not valid_l)
                     rec_stats["invalid_right"] = rec_stats.get("invalid_right", 0) + (not valid_r)
                     rec_stats["clock"] = getattr(frame, "clock_alignment", "none")
