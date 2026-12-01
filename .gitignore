@@ -63,3 +63,6 @@ out/
 # Public real-data worked example; videos are stored with Git LFS.
 !data/P3_CALIB1_example/
 !data/P3_CALIB1_example/**
+
+# Personal notes (local only)
+.notetoself.md
